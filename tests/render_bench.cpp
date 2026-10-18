@@ -16,8 +16,10 @@
 //     --camera X Y Z TX TY TZ [FOV]                   view, instead of the editor's default
 //     --no-gi  --no-soft-shadows  --no-reflections  --no-refraction
 //     --game DIR         project assets folder, for scenes that load models
-//     --rasterizer       draw one frame with the real-time renderer (the viewport's)
-//                        instead of path tracing it; --no-shadows drops the shadow pass
+//     --rasterizer       draw with the real-time renderer (the viewport's) instead
+//                        of path tracing; --no-shadows drops the shadow pass
+//     --frames N         rasterizer only: time N frames after a short warm-up and
+//                        report ms/frame (default 1, a single cold frame)
 //
 // The GPU backend needs a GL 4.3 context, so the tool opens a hidden window and
 // is not registered with CTest. Time it in the Release build.
@@ -69,7 +71,8 @@ namespace {
 			"usage: render_bench <scene.json> <out.png> [--size W H] [--samples N] [--bounces N]\n"
 			"       [--backend cpu|gpu] [--exposure X] [--sky X] [--ambient X] [--no-gi]\n"
 			"       [--no-soft-shadows] [--no-reflections] [--no-refraction] [--game DIR]\n"
-			"       [--aperture X] [--focus D] [--camera X Y Z TX TY TZ [FOV]]\n");
+			"       [--aperture X] [--focus D] [--camera X Y Z TX TY TZ [FOV]]\n"
+			"       [--rasterizer [--no-shadows] [--frames N]]\n");
 	}
 
 	double ms_since(Clock::time_point t0) {
@@ -89,6 +92,7 @@ int main(int argc, char** argv) {
 	float aperture = 0.0f, focus = -1.0f;
 	bool gi = true, soft = true, refl = true, refr = true;
 	bool rasterizer = false, shadows = true;
+	int frames = 1;
 	std::string game_dir;
 
 	// The editor's default view (EditorApp::m_EditorCamera / m_EditorCameraTransform).
@@ -121,10 +125,11 @@ int main(int argc, char** argv) {
 		else if (!std::strcmp(a, "--no-refraction")) refr = false;
 		else if (!std::strcmp(a, "--rasterizer")) rasterizer = true;
 		else if (!std::strcmp(a, "--no-shadows")) shadows = false;
+		else if (!std::strcmp(a, "--frames")) frames = std::atoi(next());
 		else if (!std::strcmp(a, "--game")) game_dir = next();
 		else { usage(); return 2; }
 	}
-	if (width < 1 || height < 1 || samples < 1 || bounces < 1) { usage(); return 2; }
+	if (width < 1 || height < 1 || samples < 1 || bounces < 1 || frames < 1) { usage(); return 2; }
 
 	SetTraceLogCallback(trace_log);
 	SetTraceLogLevel(LOG_INFO);
@@ -150,26 +155,35 @@ int main(int argc, char** argv) {
 	me::components::TransformComponent camera_transform;
 	camera_transform.position = eye;
 
-	// --- One frame of the real-time renderer, as the editor's viewport draws it ---
+	// --- The real-time renderer, as the editor's viewport draws it ---
 	if (rasterizer) {
 		me::render::init();
 		RenderTexture2D rt_tex = LoadRenderTexture(width, height);
+		auto draw_frame = [&]() {
+			// The shadow pass binds its own framebuffer, so it runs before the target.
+			if (shadows) me::render::render_shadows(eye);
+			BeginTextureMode(rt_tex);
+			me::render::clear_world(me::Color{ 30, 30, 30, 255 });
+			me::render::render_world(&camera_transform, &camera);
+			EndTextureMode();
+		};
+		// Timing several frames, skip a few first: the first one pays for driver-side
+		// shader and buffer setup, which is not the steady state being measured.
+		if (frames > 1)
+			for (int i = 0; i < 3; ++i) draw_frame();
 		auto t0 = Clock::now();
-		// The shadow pass binds its own framebuffer, so it runs before the target.
-		if (shadows) me::render::render_shadows(eye);
-		BeginTextureMode(rt_tex);
-		me::render::clear_world(me::Color{ 30, 30, 30, 255 });
-		me::render::render_world(&camera_transform, &camera);
-		EndTextureMode();
-		double frame_ms = ms_since(t0);
-
+		for (int i = 0; i < frames; ++i) draw_frame();
+		// Draw calls are asynchronous; the readback waits for all of them, so it
+		// belongs inside the timing (once, amortized over the frames).
 		Image img = LoadImageFromTexture(rt_tex.texture);
+		const double frame_ms = ms_since(t0) / frames;
+
 		ImageFlipVertical(&img); // the render texture is stored bottom-up
 		ExportImage(img, out.c_str());
 		UnloadImage(img);
 		UnloadRenderTexture(rt_tex);
-		std::printf("%s | %dx%d | rasterizador | sombras %s | %.1f ms\n",
-			out.c_str(), width, height, shadows ? "sí" : "no", frame_ms);
+		std::printf("%s | %dx%d | rasterizador | sombras %s | %d fotogramas | %.2f ms/fotograma | %.0f fps\n",
+			out.c_str(), width, height, shadows ? "sí" : "no", frames, frame_ms, 1000.0 / frame_ms);
 		me::render::shutdown();
 		CloseWindow();
 		return 0;

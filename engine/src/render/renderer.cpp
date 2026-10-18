@@ -53,6 +53,16 @@ namespace me::render {
 	static int s_ShadowsEnabledLoc;
 	static int s_ShadowMapResLoc;
 
+	// Unit primitives, uploaded to the GPU once by init(). Drawn with DrawMesh they
+	// cost one draw call each and no per-vertex CPU work: the immediate-mode
+	// DrawSphere/DrawCube they replace regenerated every vertex (a 16x16 sphere is
+	// over 8000 sin/cos calls) and transformed it on the CPU, in both the shadow and
+	// the main pass, every frame.
+	static Mesh s_CubeMesh = { 0 };
+	static Mesh s_SphereMesh = { 0 };
+	static Mesh s_PlaneMesh = { 0 };
+	static Material s_PrimitiveMaterial = { 0 };
+
 	inline static ::Color to_ray(me::Color c) { return ::Color{ c.r, c.g, c.b, c.a }; }
 
 	// A depth-texture-only framebuffer (regular RenderTextures use a non-sampleable
@@ -118,9 +128,30 @@ namespace me::render {
 		s_LightVPLoc = GetShaderLocation(s_LightingShader, "lightVP");
 		s_ShadowsEnabledLoc = GetShaderLocation(s_LightingShader, "shadowsEnabled");
 		s_ShadowMapResLoc = GetShaderLocation(s_LightingShader, "shadowMapResolution");
+
+		// 5. Unit primitives, with the extents the immediate-mode calls used
+		// (2x2x2 cube, radius-1 sphere, 2x2 plane), so scene scales keep their meaning.
+		// The sphere is 32x32 rather than the immediate-mode 16x16: at 16x16 this mesh
+		// shows its silhouette as visible facets, and once it lives on the GPU the extra
+		// vertices cost nothing measurable - the time per object is the draw call.
+		s_CubeMesh = GenMeshCube(2.0f, 2.0f, 2.0f);
+		s_SphereMesh = GenMeshSphere(1.0f, 32, 32);
+		s_PlaneMesh = GenMeshPlane(2.0f, 2.0f, 1, 1);
+		s_PrimitiveMaterial = LoadMaterialDefault();
 	}
 
 	void shutdown() {
+		UnloadMesh(s_CubeMesh);
+		UnloadMesh(s_SphereMesh);
+		UnloadMesh(s_PlaneMesh);
+		// The material only borrows a shader (draw_geometry points it at the lighting
+		// or the default one); give it back the default so UnloadMaterial frees nothing
+		// that is unloaded elsewhere.
+		s_PrimitiveMaterial.shader = s_DefaultShader;
+		UnloadMaterial(s_PrimitiveMaterial);
+		s_CubeMesh = s_SphereMesh = s_PlaneMesh = Mesh{};
+		s_PrimitiveMaterial = Material{};
+
 		UnloadShader(s_LightingShader);
 		if (s_ShadowMap.id != 0) {
 			rlUnloadTexture(s_ShadowMap.depth.id);
@@ -159,26 +190,36 @@ namespace me::render {
 	// the depth output matters there).
 	static void draw_geometry(me::Registry& reg, const Shader& model_shader, bool bind_materials) {
 		// --- DRAW 3D PRIMITIVES ---
+		// Anything still on rlgl's batch must draw before the first material is bound.
+		if (bind_materials) rlDrawRenderBatchActive();
+		s_PrimitiveMaterial.shader = model_shader;
 		for (auto [e, mesh, t] : reg.view<me::components::Shape3DComponent, me::components::TransformComponent>()) {
-			if (bind_materials) {
-				// Force Raylib to draw waiting geometry before we change shader uniforms
-				rlDrawRenderBatchActive();
-				bind_material(reg, e);
-			}
+			if (bind_materials) bind_material(reg, e);
 
 			::Color col = to_ray(mesh.color);
 			rlPushMatrix();
 			Matrix glMatrix = MatrixTranspose(t.model_matrix);
 			rlMultMatrixf((float*)&glMatrix);
 
-			if (mesh.type == me::components::Shape3DComponent::Cube) {
-				if (mesh.wireframe) DrawCubeWires({ 0,0,0 }, 2.0f, 2.0f, 2.0f, col);
-				else DrawCube({ 0,0,0 }, 2.0f, 2.0f, 2.0f, col);
-			} else if (mesh.type == me::components::Shape3DComponent::Sphere) {
-				if (mesh.wireframe) DrawSphereWires({ 0,0,0 }, 1.0f, 16, 16, col);
-				else DrawSphere({ 0,0,0 }, 1.0f, col);
-			} else if (mesh.type == me::components::Shape3DComponent::Plane) {
-				DrawPlane({ 0,0,0 }, { 2.0f, 2.0f }, col);
+			using Shape = me::components::Shape3DComponent;
+			if (mesh.wireframe && mesh.type != Shape::Plane) {
+				// Wireframes are a debug view, drawn unlit in their flat color on the immediate
+				// batch (planes never had one). Lines carry no normals: through the lighting
+				// shader they took whatever normal the previous immediate draw left behind, so
+				// their color depended on the order the scene happened to be drawn in.
+				const bool lit = model_shader.id == s_LightingShader.id;
+				if (lit) rlSetShader(s_DefaultShader.id, s_DefaultShader.locs);
+				if (mesh.type == Shape::Cube) DrawCubeWires({ 0,0,0 }, 2.0f, 2.0f, 2.0f, col);
+				else DrawSphereWires({ 0,0,0 }, 1.0f, 16, 16, col);
+				rlDrawRenderBatchActive();
+				if (lit) rlSetShader(s_LightingShader.id, s_LightingShader.locs);
+			} else {
+				// DrawMesh composes its transform with rlgl's matrix stack (the push/mult
+				// above), exactly as DrawModel does for the models below.
+				const Mesh& unit = mesh.type == Shape::Cube ? s_CubeMesh
+				                 : mesh.type == Shape::Sphere ? s_SphereMesh : s_PlaneMesh;
+				s_PrimitiveMaterial.maps[MATERIAL_MAP_DIFFUSE].color = col;
+				DrawMesh(unit, s_PrimitiveMaterial, MatrixIdentity());
 			}
 			rlPopMatrix();
 		}

@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **Real-time viewport 7-14x faster with many primitives**: cubes, spheres and planes are drawn from unit meshes uploaded to the GPU once, instead of raylib's immediate-mode `DrawCube`/`DrawSphere`, which regenerated every vertex (a 16x16 sphere is over 8000 sin/cos calls), transformed it on the CPU, and did so in both the shadow and the main pass, flushing the batch before each object. At 1280x720 the 500-sphere stress scene drops from 28.2 to 2.5 ms per frame and the 1000-sphere one from 67 to 4.9; the cost per object falls from about 68 to 5 us. Images are unchanged apart from tessellation: the sphere mesh is 32x32, since at 16x16 its silhouette shows facets, and the extra vertices cost nothing measurable.
+
+### Fixed
+- **Wireframe primitives took their color from draw order**: lines carry no normals, so through the lighting shader they used whatever normal the previous immediate-mode draw had left behind, and could turn grey depending on what was drawn before them. They are now drawn unlit, in their flat color.
+
+### Added
+- **`render_bench --frames N`**: with `--rasterizer`, times N frames after a short warm-up and reports ms per frame and fps, with a readback so the GPU work is included. A single frame measured mostly driver setup.
+
 ## [1.1.1] - 2026-09-30
 
 A usability pass driven by a step-by-step comparison of the render workflow against Blender: common operations take fewer actions, and the render preview now converges on its own.
