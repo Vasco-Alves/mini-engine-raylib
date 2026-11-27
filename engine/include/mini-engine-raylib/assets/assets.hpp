@@ -31,5 +31,8 @@ namespace me::assets {
 	ModelId load_model(const char* uri);
 	void release(ModelId id);
 	bool is_model_valid(ModelId id);
+	// The URI the model was loaded from, e.g. "game://models/dragon.glb"
+	// ("" for an invalid handle). Editors show it as the model's name.
+	std::string model_uri(ModelId id);
 
 } // namespace me::assets

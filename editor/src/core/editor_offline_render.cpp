@@ -1,4 +1,5 @@
 #include "editor/core/editor_app.hpp"
+#include "editor/ui/ui.hpp"
 
 #include <imgui.h>
 #include <nlohmann/json.hpp>
@@ -140,24 +141,61 @@ namespace editor {
 	// All offline-render popups: the export/animation settings dialogs and the
 	// two progress dialogs that actually drive the renders chunk by chunk.
 	void EditorApp::draw_offline_render_modals() {
+		using namespace ui;
+		const float s = ui_scale();
+		const ImVec2 button_size(150.0f * s, 0.0f);
+
+		// Output size row shared by both dialogs: width x height plus the
+		// common presets, so nobody has to remember 3840 x 2160.
+		auto resolution_rows = [&]() {
+			property("Resolution");
+			const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+			ImGui::SetNextItemWidth(half);
+			ImGui::InputInt("##Width", &m_Raytracer.export_width, 0);
+			ImGui::SameLine();
+			ImGui::SetNextItemWidth(half);
+			ImGui::InputInt("##Height", &m_Raytracer.export_height, 0);
+
+			property("Presets");
+			struct Preset { const char* label; int w, h; };
+			static const Preset presets[] = { { "HD", 1280, 720 }, { "Full HD", 1920, 1080 }, { "QHD", 2560, 1440 }, { "4K", 3840, 2160 } };
+			const float pw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 3.0f) / 4.0f;
+			for (int i = 0; i < IM_ARRAYSIZE(presets); ++i) {
+				if (i > 0) ImGui::SameLine();
+				const bool current = m_Raytracer.export_width == presets[i].w && m_Raytracer.export_height == presets[i].h;
+				if (button(presets[i].label, current ? Kind::Primary : Kind::Secondary, ImVec2(pw, 0.0f))) {
+					m_Raytracer.export_width = presets[i].w;
+					m_Raytracer.export_height = presets[i].h;
+				}
+				char tip[32];
+				snprintf(tip, sizeof(tip), "%d x %d", presets[i].w, presets[i].h);
+				tooltip(tip);
+			}
+		};
+
 		// ==========================================
 		// 2. EXPORT RENDER MODAL (Settings)
 		// ==========================================
-		if (m_ShowExportModal) ImGui::OpenPopup("Export High-Res Render");
-		if (ImGui::BeginPopupModal("Export High-Res Render", &m_ShowExportModal, ImGuiWindowFlags_AlwaysAutoResize)) {
+		if (m_ShowExportModal) ImGui::OpenPopup("Export Image");
+		ImGui::SetNextWindowSize(ImVec2(480.0f * s, 0.0f));
+		if (ImGui::BeginPopupModal("Export Image", &m_ShowExportModal, ImGuiWindowFlags_NoResize)) {
+			ImGui::PushTextWrapPos(0.0f);
+			dim_text("Path-traces the current view at high resolution and saves a PNG in the project's renders/ folder.");
+			ImGui::PopTextWrapPos();
+			ImGui::Spacing();
 
-			ImGui::Text("Export Settings");
-			ImGui::Separator();
-			ImGui::Dummy(ImVec2(0, 5));
-
-			// These apply ONLY to the export — the viewport keeps its own
+			// These apply ONLY to the export: the viewport keeps its own
 			// resolution / samples / bounces and gets them back afterwards.
-			ImGui::InputInt("Width", &m_Raytracer.export_width);
-			ImGui::InputInt("Height", &m_Raytracer.export_height);
-			ImGui::InputInt("Samples (Rays per Pixel)", &m_Raytracer.export_samples);
-			ImGui::InputInt("Max Bounces", &m_Raytracer.export_bounces);
+			if (begin_properties("##ExportProps")) {
+				resolution_rows();
+				property("Samples", "Rays per pixel. Noise falls with the square root:\n4x the samples = half the noise.");
+				ImGui::InputInt("##Samples", &m_Raytracer.export_samples);
+				property("Max Bounces");
+				ImGui::InputInt("##Bounces", &m_Raytracer.export_bounces);
+				end_properties();
+			}
 
-			// Workload estimate — helps pick a backend before committing. GPU
+			// Workload estimate: helps pick a backend before committing. GPU
 			// work is dispatched in short row bands (so a heavy frame can't trip
 			// the OS GPU watchdog), but very large exports still tax the UI.
 			{
@@ -165,32 +203,36 @@ namespace editor {
 				double work = mpx * (double)std::max(1, m_Raytracer.export_bounces);
 				int vram_mb = (int)(mpx * 24.0) + 1; // output image + float accumulation + readback staging
 
-				ImGui::Dummy(ImVec2(0, 6));
-				ImGui::Separator();
-				ImGui::TextDisabled("Estimate: %.1f MP/sample  |  ~%d MB VRAM  |  %d samples",
-					mpx, vram_mb, m_Raytracer.export_samples);
+				ImGui::Spacing();
+				ImGui::PushFont(nullptr, kFontSizeSmall);
+				ImGui::TextColored(col::text_faint, "%.1f MP per sample   ~%d MB VRAM   %d samples   %s backend",
+					mpx, vram_mb, m_Raytracer.export_samples,
+					m_Raytracer.current_backend == me::systems::RenderBackend::GPU ? "GPU" : "CPU");
+				ImGui::PopFont();
 
+				const char* warning = nullptr;
 				if (m_Raytracer.current_backend == me::systems::RenderBackend::GPU) {
-					if (work > 120.0) {
-						ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.3f, 1.0f),
-							"Very heavy GPU export — the UI will be sluggish while it runs.");
-						ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.3f, 1.0f),
-							"If your GPU driver still resets, switch the Backend to CPU.");
-					} else if (work > 40.0) {
-						ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f),
-							"Heavy GPU export — rendered in bands; the UI may stutter.");
-					}
+					if (work > 120.0) warning = "Very heavy GPU export: the UI will be sluggish while it runs. "
+						"If your GPU driver still resets, switch the Backend to CPU.";
+					else if (work > 40.0) warning = "Heavy GPU export: rendered in bands; the UI may stutter.";
 				} else if (work > 8.0) {
-					ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f),
-						"CPU at this size will be slow — the GPU backend renders in");
-					ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f),
-						"watchdog-safe bands and is usually the faster, safe choice.");
+					warning = "The CPU will be slow at this size. The GPU backend renders in watchdog-safe "
+						"bands and is usually the faster, safe choice.";
+				}
+				if (warning) {
+					ImGui::TextColored(col::warning, ICON_FA_TRIANGLE_EXCLAMATION);
+					ImGui::SameLine();
+					ImGui::PushTextWrapPos(0.0f);
+					ImGui::TextColored(col::warning, "%s", warning);
+					ImGui::PopTextWrapPos();
 				}
 			}
 
-			ImGui::Dummy(ImVec2(0, 10));
+			ImGui::Spacing();
+			ImGui::Separator();
+			ImGui::Spacing();
 
-			if (ImGui::Button("Render & Save", ImVec2(120, 0))) {
+			if (button(ICON_FA_IMAGE "  Render & Save", Kind::Primary, button_size)) {
 
 				// 1. Create directory and filename
 				std::string renders_dir = (m_ProjectPath / "renders").string();
@@ -238,7 +280,7 @@ namespace editor {
 			}
 
 			ImGui::SameLine();
-			if (ImGui::Button("Cancel", ImVec2(120, 0))) {
+			if (button("Cancel", Kind::Secondary, ImVec2(110.0f * s, 0.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
 				m_ShowExportModal = false;
 				ImGui::CloseCurrentPopup();
 			}
@@ -249,34 +291,46 @@ namespace editor {
 		// RENDER ANIMATION MODAL (Settings)
 		// ==========================================
 		if (m_ShowAnimRenderModal) ImGui::OpenPopup("Render Animation");
-		if (ImGui::BeginPopupModal("Render Animation", &m_ShowAnimRenderModal, ImGuiWindowFlags_AlwaysAutoResize)) {
-			ImGui::Text("Animation Settings");
-			ImGui::Separator();
-			ImGui::Dummy(ImVec2(0, 5));
+		ImGui::SetNextWindowSize(ImVec2(480.0f * s, 0.0f));
+		if (ImGui::BeginPopupModal("Render Animation", &m_ShowAnimRenderModal, ImGuiWindowFlags_NoResize)) {
+			ImGui::PushTextWrapPos(0.0f);
+			dim_text("Renders every frame of the timeline with the path tracer, as numbered PNGs.");
+			ImGui::PopTextWrapPos();
+			ImGui::Spacing();
 
-			ImGui::InputInt("Width", &m_Raytracer.export_width);
-			ImGui::InputInt("Height", &m_Raytracer.export_height);
-			ImGui::InputInt("Samples per Frame", &m_Raytracer.export_samples);
-			ImGui::InputInt("Max Bounces", &m_Raytracer.export_bounces);
-			ImGui::InputInt("Frame Rate (FPS)", &m_AnimFps);
+			if (begin_properties("##AnimProps")) {
+				resolution_rows();
+				property("Samples / Frame");
+				ImGui::InputInt("##Samples", &m_Raytracer.export_samples);
+				property("Max Bounces");
+				ImGui::InputInt("##Bounces", &m_Raytracer.export_bounces);
+				property("Frame Rate");
+				ImGui::InputInt("##Fps", &m_AnimFps);
+				end_properties();
+			}
 
 			int show_fps = std::max(1, m_AnimFps);
 			int frames = (int)std::ceil(m_Animation.duration() * (float)show_fps) + 1;
-			ImGui::Dummy(ImVec2(0, 6));
-			ImGui::Separator();
-			ImGui::TextDisabled("Duration: %.2fs  ->  %d frames at %d fps",
-				m_Animation.duration(), frames, show_fps);
-			ImGui::TextDisabled("Output: renders/anim_<timestamp>/frame_0001.png ...");
-			ImGui::TextDisabled("Join:   ffmpeg -framerate %d -i frame_%%04d.png -c:v libx264 -pix_fmt yuv420p out.mp4", show_fps);
+			ImGui::Spacing();
+			ImGui::PushFont(nullptr, kFontSizeSmall);
+			ImGui::TextColored(col::text_dim, "%.2f s  ->  %d frames at %d fps", m_Animation.duration(), frames, show_fps);
+			ImGui::TextColored(col::text_faint, "Output: renders/anim_<timestamp>/frame_0001.png ...");
+			ImGui::TextColored(col::text_faint, "Join: ffmpeg -framerate %d -i frame_%%04d.png -c:v libx264 -pix_fmt yuv420p out.mp4", show_fps);
+			ImGui::PopFont();
 
-			ImGui::Dummy(ImVec2(0, 10));
-			if (ImGui::Button("Start Render", ImVec2(120, 0))) {
+			ImGui::Spacing();
+			ImGui::Separator();
+			ImGui::Spacing();
+			if (button(ICON_FA_FILM "  Start Render", Kind::Primary, button_size)) {
 				start_animation_render();
 				m_ShowAnimRenderModal = false;
 				ImGui::CloseCurrentPopup();
 			}
 			ImGui::SameLine();
-			if (ImGui::Button("Cancel", ImVec2(120, 0))) { m_ShowAnimRenderModal = false; ImGui::CloseCurrentPopup(); }
+			if (button("Cancel", Kind::Secondary, ImVec2(110.0f * s, 0.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+				m_ShowAnimRenderModal = false;
+				ImGui::CloseCurrentPopup();
+			}
 			ImGui::EndPopup();
 		}
 
@@ -297,16 +351,19 @@ namespace editor {
 				m_IsExporting = false;
 			};
 
-			ImGui::Text("Rendering High-Resolution Image (%dx%d)", m_Raytracer.export_width, m_Raytracer.export_height);
-			ImGui::Dummy(ImVec2(0, 5));
+			ImGui::TextColored(ui::col::accent_text, ICON_FA_IMAGE);
+			ImGui::SameLine();
+			ImGui::Text("Rendering %d x %d", m_Raytracer.export_width, m_Raytracer.export_height);
+			ImGui::Spacing();
 
 			// Progress reads the raytracer's own accumulation counter, so the
 			// bar can never drift from what was actually rendered.
 			int done = m_Raytracer.get_sample_count();
 			float progress = (float)done / (float)m_Raytracer.export_samples;
 			if (progress > 1.0f) progress = 1.0f;
-			ImGui::ProgressBar(progress, ImVec2(300, 20));
-			ImGui::Text("Calculating sample: %d / %d", done, m_Raytracer.export_samples);
+			char overlay[64];
+			snprintf(overlay, sizeof(overlay), "%d / %d samples", done, m_Raytracer.export_samples);
+			ImGui::ProgressBar(progress, ImVec2(340.0f * ui::ui_scale(), 0.0f), overlay);
 
 			// Render a chunk of samples per UI frame, sized so each UI frame does
 			// roughly constant work: small exports batch up to 10 samples, huge
@@ -324,8 +381,8 @@ namespace editor {
 				ImGui::CloseCurrentPopup();
 			}
 
-			ImGui::Dummy(ImVec2(0, 5));
-			if (ImGui::Button("Cancel", ImVec2(300, 0))) {
+			ImGui::Spacing();
+			if (ui::button("Cancel", ui::Kind::Secondary, ImVec2(340.0f * ui::ui_scale(), 0.0f))) {
 				finish_export(); // no PNG written
 				ImGui::CloseCurrentPopup();
 			}
@@ -349,19 +406,25 @@ namespace editor {
 			};
 
 			float fps = (float)std::max(1, m_AnimFps);
-			ImGui::Text("Rendering %d frames at %dx%d", m_AnimTotalFrames, m_Raytracer.export_width, m_Raytracer.export_height);
-			ImGui::Dummy(ImVec2(0, 5));
+			ImGui::TextColored(ui::col::accent_text, ICON_FA_FILM);
+			ImGui::SameLine();
+			ImGui::Text("Rendering %d frames at %d x %d", m_AnimTotalFrames, m_Raytracer.export_width, m_Raytracer.export_height);
+			ImGui::Spacing();
 
 			float frame_prog = m_AnimTotalFrames > 0 ? (float)m_AnimRenderFrame / (float)m_AnimTotalFrames : 0.0f;
-			ImGui::ProgressBar(frame_prog, ImVec2(320, 20));
-			ImGui::Text("Frame %d / %d (t = %.2fs)", m_AnimRenderFrame + 1, m_AnimTotalFrames,
+			char frame_overlay[64];
+			snprintf(frame_overlay, sizeof(frame_overlay), "Frame %d / %d  (t = %.2f s)", m_AnimRenderFrame + 1, m_AnimTotalFrames,
 				std::min((float)m_AnimRenderFrame / fps, m_Animation.duration()));
+			ImGui::ProgressBar(frame_prog, ImVec2(360.0f * ui::ui_scale(), 0.0f), frame_overlay);
 
 			int done_samples = m_Raytracer.get_sample_count();
 			float sample_prog = (float)done_samples / (float)m_Raytracer.export_samples;
 			if (sample_prog > 1.0f) sample_prog = 1.0f;
-			ImGui::ProgressBar(sample_prog, ImVec2(320, 14));
-			ImGui::Text("Sample %d / %d", done_samples, m_Raytracer.export_samples);
+			char sample_overlay[64];
+			snprintf(sample_overlay, sizeof(sample_overlay), "%d / %d samples", done_samples, m_Raytracer.export_samples);
+			ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ui::col::alpha(ui::col::accent, 0.55f));
+			ImGui::ProgressBar(sample_prog, ImVec2(360.0f * ui::ui_scale(), 0.0f), sample_overlay);
+			ImGui::PopStyleColor();
 
 			// Same adaptive pacing as the PNG export: constant work per UI frame.
 			long long px = (long long)m_Raytracer.export_width * (long long)m_Raytracer.export_height;
@@ -390,8 +453,8 @@ namespace editor {
 				}
 			}
 
-			ImGui::Dummy(ImVec2(0, 5));
-			if (ImGui::Button("Cancel", ImVec2(320, 0))) {
+			ImGui::Spacing();
+			if (ui::button("Cancel", ui::Kind::Secondary, ImVec2(360.0f * ui::ui_scale(), 0.0f))) {
 				me::logger::info("Animation render cancelled. Finished frames kept in: " + m_AnimOutDir);
 				finish_anim();
 				ImGui::CloseCurrentPopup();

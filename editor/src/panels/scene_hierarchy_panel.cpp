@@ -1,7 +1,11 @@
 #include "editor/panels/scene_hierarchy_panel.hpp"
 #include "editor/core/entity_commands.hpp"
+#include "editor/ui/entity_icon.hpp"
+#include "editor/ui/ui.hpp"
 
 #include <imgui.h>
+#include <algorithm>
+#include <cctype>
 #include <string>
 #include <cstdio>
 #include <memory>
@@ -13,6 +17,21 @@
 #include <mini-engine-raylib/audio/audio.hpp>
 
 namespace editor {
+
+	namespace {
+
+		std::string entity_name(me::Registry& reg, me::entity::entity_id e) {
+			auto* tag = reg.try_get_component<me::components::TagComponent>(e);
+			if (tag && !tag->name.empty()) return tag->name;
+			return "Entity " + std::to_string(e);
+		}
+
+		std::string to_lower(std::string s) {
+			std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+			return s;
+		}
+
+	} // namespace
 
 	void SceneHierarchyPanel::set_context(me::Registry* context) {
 		m_Context = context;
@@ -36,40 +55,60 @@ namespace editor {
 
 		ImGui::Begin("Scene Hierarchy");
 
-		// 1. Draw only Root Entities (entities without a parent)
-		for (auto [entity, t] : m_Context->view<me::components::TransformComponent>()) {
-			// Only kick off the drawing chain if it's a top-level object
-			if (t.parent == me::entity::null) {
-				draw_entity_node(entity, command_history);
+		// ------------------------------------------------------------------
+		// Header: search field + create button. Creating used to hide behind a
+		// right-click on empty space; the "+" makes it discoverable.
+		// ------------------------------------------------------------------
+		const float add_w = ImGui::GetFrameHeight();
+		ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - add_w - ImGui::GetStyle().ItemSpacing.x);
+		ImGui::InputTextWithHint("##HierarchySearch", ICON_FA_MAGNIFYING_GLASS "  Search", m_Filter, sizeof(m_Filter));
+		ImGui::SameLine();
+		if (ui::button(ICON_FA_PLUS "##AddEntity", ui::Kind::Primary, ImVec2(add_w, add_w)))
+			ImGui::OpenPopup("##CreateEntityPopup");
+		ui::tooltip("Create an entity");
+		if (ImGui::BeginPopup("##CreateEntityPopup")) {
+			draw_create_menu(command_history, me::entity::null);
+			ImGui::EndPopup();
+		}
+		ImGui::Spacing();
+
+		// ------------------------------------------------------------------
+		// The tree (or the search results), in its own scrolling region so the
+		// header stays put.
+		// ------------------------------------------------------------------
+		ImGui::BeginChild("##HierarchyTree");
+
+		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 1.0f));
+		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 4.0f));
+		bool any_entity = false;
+		if (m_Filter[0] != '\0') {
+			draw_filtered(command_history);
+			any_entity = true;
+		} else {
+			// Only kick off the drawing chain at top-level entities.
+			for (auto [entity, t] : m_Context->view<me::components::TransformComponent>()) {
+				any_entity = true;
+				if (t.parent == me::entity::null) draw_entity_node(entity, command_history);
 			}
 		}
+		ImGui::PopStyleVar(2);
 
-		// Deselect if clicking in empty space
+		if (!any_entity)
+			ui::empty_state(ICON_FA_CUBES, "This scene is empty", "Create an entity with the + button, or right-click here.");
+
+		// Deselect when clicking empty space.
 		if (ImGui::IsMouseDown(0) && ImGui::IsWindowHovered()) {
 			m_SelectionContext = me::entity::null;
 		}
 
-		// Right-Click Empty Space -> Create Entity
+		// Right-click empty space -> create menu.
 		if (ImGui::BeginPopupContextWindow("HierarchyContext", ImGuiPopupFlags_MouseButtonRight | ImGuiPopupFlags_NoOpenOverItems)) {
-			auto create = [&](const char* name, std::optional<me::components::Shape3DComponent::Type> primitive) {
-				auto cmd = std::make_unique<editor::CreateEntityCommand>(*m_Context, name, me::entity::null, primitive);
-				auto* raw = cmd.get();
-				command_history.AddCommand(std::move(cmd));
-				m_SelectionContext = raw->created_id(); // Auto-select new entity
-			};
-			if (ImGui::MenuItem("Create Empty Entity")) create("New Entity", std::nullopt);
-
-			// Common primitives one click away, instead of empty entity +
-			// Add Component + picking the shape type.
-			ImGui::SeparatorText("3D Primitive");
-			if (ImGui::MenuItem("Cube"))   create("Cube", me::components::Shape3DComponent::Cube);
-			if (ImGui::MenuItem("Sphere")) create("Sphere", me::components::Shape3DComponent::Sphere);
-			if (ImGui::MenuItem("Plane"))  create("Plane", me::components::Shape3DComponent::Plane);
+			draw_create_menu(command_history, me::entity::null);
 			ImGui::EndPopup();
 		}
 
-		// 2. Drag & Drop into empty space to "Unparent" (Move to Root)
-		ImGui::Dummy(ImGui::GetContentRegionAvail()); // Invisible drop zone taking up remaining window space
+		// Drag & drop into empty space to "unparent" (move to root).
+		ImGui::Dummy(ImGui::GetContentRegionAvail()); // invisible drop zone filling the rest
 		if (ImGui::BeginDragDropTarget()) {
 			if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("HIERARCHY_ENTITY")) {
 				me::entity::entity_id dropped_entity = *(const me::entity::entity_id*)payload->Data;
@@ -90,10 +129,44 @@ namespace editor {
 			ImGui::EndDragDropTarget();
 		}
 
+		ImGui::EndChild();
 		ImGui::End();
 	}
 
-	// Inline rename: replaces the entity's tree-node label with an InputText.
+	void SceneHierarchyPanel::draw_create_menu(editor::CommandHistory& command_history, me::entity::entity_id parent) {
+		auto create = [&](const char* name, std::optional<me::components::Shape3DComponent::Type> primitive) {
+			auto cmd = std::make_unique<editor::CreateEntityCommand>(*m_Context, name, parent, primitive);
+			auto* raw = cmd.get();
+			command_history.AddCommand(std::move(cmd));
+			m_SelectionContext = raw->created_id(); // auto-select the new entity
+		};
+
+		if (ImGui::MenuItem(ICON_FA_CIRCLE_DOT "  Empty Entity")) create("New Entity", std::nullopt);
+
+		// Common primitives one click away, instead of empty entity + Add
+		// Component + picking the shape type.
+		ImGui::SeparatorText("3D Primitives");
+		if (ImGui::MenuItem(ICON_FA_CUBE "  Cube"))    create("Cube", me::components::Shape3DComponent::Cube);
+		if (ImGui::MenuItem(ICON_FA_GLOBE "  Sphere")) create("Sphere", me::components::Shape3DComponent::Sphere);
+		if (ImGui::MenuItem(ICON_FA_SQUARE "  Plane")) create("Plane", me::components::Shape3DComponent::Plane);
+	}
+
+	void SceneHierarchyPanel::draw_filtered(editor::CommandHistory& command_history) {
+		const std::string needle = to_lower(m_Filter);
+		int shown = 0;
+		for (auto [entity, t] : m_Context->view<me::components::TransformComponent>()) {
+			(void)t;
+			if (to_lower(entity_name(*m_Context, entity)).find(needle) == std::string::npos) continue;
+			draw_entity_node(entity, command_history, /*flat*/ true);
+			++shown;
+		}
+		if (shown == 0) {
+			ImGui::Spacing();
+			ImGui::TextColored(ui::col::text_faint, "No entity matches \"%s\".", m_Filter);
+		}
+	}
+
+	// Inline rename: replaces the entity's row with an InputText.
 	// Enter / clicking away commits (undoable); Escape cancels.
 	void SceneHierarchyPanel::draw_rename_field(me::entity::entity_id entity, editor::CommandHistory& command_history) {
 		ImGui::PushID((int)entity);
@@ -127,38 +200,40 @@ namespace editor {
 		ImGui::PopID();
 	}
 
-	void SceneHierarchyPanel::draw_entity_node(me::entity::entity_id entity, editor::CommandHistory& command_history) {
+	void SceneHierarchyPanel::draw_entity_node(me::entity::entity_id entity, editor::CommandHistory& command_history, bool flat) {
 		if (!m_Context->is_alive(entity)) return;
 
 		auto* transform = m_Context->try_get_component<me::components::TransformComponent>(entity);
 		if (!transform) return;
 
-		// While renaming, the node row becomes a text field (children reappear after).
+		// While renaming, the row becomes a text field (children reappear after).
 		if (m_RenamingEntity == entity) {
 			draw_rename_field(entity, command_history);
 			return;
 		}
 
-		const char* display_name;
-		char buffer[64];
+		const std::string display_name = entity_name(*m_Context, entity);
+		const bool selected = (m_SelectionContext == entity);
 
-		auto* tag = m_Context->try_get_component<me::components::TagComponent>(entity);
-		if (tag && !tag->name.empty()) {
-			display_name = tag->name.c_str();
-		} else {
-			snprintf(buffer, sizeof(buffer), "Entity %u", entity);
-			display_name = buffer;
+		ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAvailWidth |
+			ImGuiTreeNodeFlags_FramePadding;
+		if (selected) flags |= ImGuiTreeNodeFlags_Selected;
+		// No children (or a search result): a flat leaf without the arrow.
+		if (flat || transform->children.empty()) flags |= ImGuiTreeNodeFlags_Leaf;
+
+		// The label is drawn by hand below, so the icon can have its own color.
+		bool opened = ImGui::TreeNodeEx((void*)(uint64_t)(uint32_t)entity, flags, "%s", "");
+		{
+			const ImVec2 rmin = ImGui::GetItemRectMin();
+			const ImVec2 rmax = ImGui::GetItemRectMax();
+			const ui::EntityIcon icon = ui::entity_icon(*m_Context, entity);
+			const float x = rmin.x + ImGui::GetTreeNodeToLabelSpacing() - 4.0f;
+			const float y = rmin.y + (rmax.y - rmin.y - ImGui::GetTextLineHeight()) * 0.5f;
+			ImDrawList* dl = ImGui::GetWindowDrawList();
+			dl->AddText(ImVec2(x, y), ImGui::GetColorU32(icon.color), icon.glyph);
+			dl->AddText(ImVec2(x + ImGui::GetFontSize() * 1.35f, y),
+				ImGui::GetColorU32(selected ? ImGuiCol_Text : ImGuiCol_Text), display_name.c_str());
 		}
-
-		ImGuiTreeNodeFlags flags = ((m_SelectionContext == entity) ? ImGuiTreeNodeFlags_Selected : 0) | ImGuiTreeNodeFlags_OpenOnArrow;
-		flags |= ImGuiTreeNodeFlags_SpanAvailWidth;
-
-		// If this entity has no children, render it as a flat leaf (no dropdown arrow)
-		if (transform->children.empty()) {
-			flags |= ImGuiTreeNodeFlags_Leaf;
-		}
-
-		bool opened = ImGui::TreeNodeEx((void*)(uint64_t)(uint32_t)entity, flags, "%s", display_name);
 
 		if (ImGui::IsItemClicked()) {
 			m_SelectionContext = entity;
@@ -174,7 +249,7 @@ namespace editor {
 		// ==========================================
 		if (ImGui::BeginDragDropSource()) {
 			ImGui::SetDragDropPayload("HIERARCHY_ENTITY", &entity, sizeof(me::entity::entity_id));
-			ImGui::Text("Move %s", display_name);
+			ImGui::Text(ICON_FA_ARROWS_UP_DOWN_LEFT_RIGHT "  Move %s", display_name.c_str());
 			ImGui::EndDragDropSource();
 		}
 
@@ -224,18 +299,18 @@ namespace editor {
 		// --- Right-Click Specific Entity ---
 		if (ImGui::BeginPopupContextItem()) {
 
-			if (ImGui::MenuItem("Create Empty Child")) {
+			if (ImGui::MenuItem(ICON_FA_CIRCLE_DOT "  Create Empty Child")) {
 				auto cmd = std::make_unique<editor::CreateEntityCommand>(*m_Context, "New Child Entity", entity);
 				auto* raw = cmd.get();
 				command_history.AddCommand(std::move(cmd));
 				m_SelectionContext = raw->created_id();
 			}
 
-			if (ImGui::MenuItem("Rename", "F2")) {
+			if (ImGui::MenuItem(ICON_FA_PEN "  Rename", "F2")) {
 				begin_rename(entity);
 			}
 
-			if (ImGui::MenuItem("Duplicate", "Ctrl+D")) {
+			if (ImGui::MenuItem(ICON_FA_CLONE "  Duplicate", "Ctrl+D")) {
 				auto cmd = std::make_unique<editor::DuplicateEntityCommand>(*m_Context, entity);
 				auto* raw = cmd.get();
 				command_history.AddCommand(std::move(cmd));
@@ -244,7 +319,7 @@ namespace editor {
 
 			// Unparent Option (undoable)
 			if (transform->parent != me::entity::null) {
-				if (ImGui::MenuItem("Unparent (Move to Root)")) {
+				if (ImGui::MenuItem(ICON_FA_ARROW_TURN_UP "  Unparent (Move to Root)")) {
 					Vector3 world_pos = {
 						transform->model_matrix.m12,
 						transform->model_matrix.m13,
@@ -257,8 +332,8 @@ namespace editor {
 
 			ImGui::Separator();
 
-			ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.9f, 0.2f, 0.2f, 1.0f));
-			if (ImGui::MenuItem("Delete Entity", "Del")) {
+			ImGui::PushStyleColor(ImGuiCol_Text, ui::col::danger);
+			if (ImGui::MenuItem(ICON_FA_TRASH_CAN "  Delete", "Del")) {
 				// Undoable: snapshots the whole entity (components + hierarchy).
 				// Children are orphaned to root, exactly like the Delete key.
 				command_history.AddCommand(std::make_unique<editor::DeleteEntityCommand>(*m_Context, entity));
@@ -275,10 +350,12 @@ namespace editor {
 		// RECURSIVE DRAWING
 		// ==========================================
 		if (opened) {
-			// Copy the vector so iterator doesn't crash if an item is deleted while looping
-			auto children_copy = transform->children;
-			for (auto child_id : children_copy) {
-				draw_entity_node(child_id, command_history);
+			if (!flat) {
+				// Copy the vector so the iterator survives a child being deleted mid-loop
+				auto children_copy = transform->children;
+				for (auto child_id : children_copy) {
+					draw_entity_node(child_id, command_history);
+				}
 			}
 			ImGui::TreePop();
 		}

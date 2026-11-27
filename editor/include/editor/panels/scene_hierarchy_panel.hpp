@@ -27,12 +27,22 @@ namespace editor {
 		void begin_rename(me::entity::entity_id entity);
 
 	private:
-		void draw_entity_node(me::entity::entity_id entity, editor::CommandHistory& command_history);
+		// One row (and, unless `flat`, its children). Flat rows are leaves: the
+		// search results list matches without their subtrees.
+		void draw_entity_node(me::entity::entity_id entity, editor::CommandHistory& command_history, bool flat = false);
 		void draw_rename_field(me::entity::entity_id entity, editor::CommandHistory& command_history);
+		// Create-entity menu items, shared by the "+" button and right-click
+		// on empty space. New entities go under `parent` (null = root).
+		void draw_create_menu(editor::CommandHistory& command_history, me::entity::entity_id parent);
+		// Flat list of the entities whose name contains the search text.
+		void draw_filtered(editor::CommandHistory& command_history);
 
 	private:
 		me::Registry* m_Context = nullptr;
 		me::entity::entity_id m_SelectionContext = me::entity::null;
+
+		// --- Search ---
+		char m_Filter[128] = {};
 
 		// --- Inline rename state ---
 		me::entity::entity_id m_RenamingEntity = me::entity::null;

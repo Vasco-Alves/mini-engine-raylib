@@ -164,6 +164,11 @@ namespace me::assets {
 		return it->second.c_str();
 	}
 
+	std::string model_uri(ModelId id) {
+		const char* path = internal_get_model_path(id);
+		return path ? path : "";
+	}
+
 	const me::raytracing::TriangleBVH* internal_get_model_bvh(ModelId id) {
 		if (id.handle == 0) return nullptr;
 		auto it = s_models.find(id.handle);

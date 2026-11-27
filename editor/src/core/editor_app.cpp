@@ -1,8 +1,10 @@
 #include "editor/core/editor_app.hpp"
 #include "editor/core/entity_commands.hpp"
+#include "editor/ui/ui.hpp"
 #include "editor/utils/file_dialogs.hpp"
 
 #include <imgui.h>
+#include <imgui_internal.h> // BeginViewportSideBar (toolbar + status bar)
 #include <rlImGui.h>
 #include <ImGuizmo.h>
 #include <raymath.h>
@@ -53,6 +55,7 @@ namespace editor {
 		}
 
 		rlImGuiSetup(true);
+		ui::load_fonts();
 		ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_DockingEnable;
 		// A plain click (no drag) on a numeric field starts typing, as in Blender,
 		// instead of requiring a double-click; dragging still scrubs the value.
@@ -69,7 +72,7 @@ namespace editor {
 			else m_PendingLayoutLoad = "root://assets/layouts/layout_edit.ini"; // skipped if absent
 		}
 
-		apply_theme();
+		ui::apply_theme();
 
 		subcribe_events();
 
@@ -474,6 +477,7 @@ namespace editor {
 
 		draw_menu_bar();
 		draw_toolbar();
+		draw_status_bar();
 
 		// --- Draw Panels (per-mode visibility; toggled in View > Panels) ---
 		PanelSet& panels = active_panels();
@@ -536,154 +540,8 @@ namespace editor {
 			}
 		}
 
-		if ((m_SceneState == SceneState::Render || rt_play_active) && panels.raytracer_settings) {
-			ImGui::Begin("Raytracer Settings");
-
-			// --- RT PLAY (real-time) controls — shown while path-tracing play mode ---
-			if (rt_play_active) {
-				ImGui::TextDisabled("RT Play (real-time)");
-				ImGui::SliderInt("Samples / Frame", &m_Raytracer.play_samples_per_frame, 1, 64);
-				if (ImGui::IsItemHovered())
-					ImGui::SetTooltip("Paths traced per pixel each frame. Noise falls with the square root;\nlower the Resolution Scale to afford more.");
-				ImGui::Checkbox("Lock Noise Pattern", &m_Raytracer.lock_noise_pattern);
-				if (ImGui::IsItemHovered())
-					ImGui::SetTooltip("Reuse the same sample seeds every frame: residual noise becomes a\nstable dither pattern instead of animated static.");
-				ImGui::Separator();
-				ImGui::Dummy(ImVec2(0, 5));
-			}
-
-			// --- BACKEND TOGGLE ---
-			const char* backend_names[] = { "CPU PathTracer", "GPU Compute Shader" };
-			int current_backend = (int)m_Raytracer.current_backend;
-			if (ImGui::Combo("Backend", &current_backend, backend_names, IM_ARRAYSIZE(backend_names))) {
-				m_Raytracer.current_backend = (me::systems::RenderBackend)current_backend;
-				m_Raytracer.reset_accumulation(&me::get_registry());
-			}
-
-			ImGui::Text("Frames Accumulated: %d / %d", m_Raytracer.get_sample_count(), m_Raytracer.preview_samples);
-
-			ImGui::Separator();
-			ImGui::Dummy(ImVec2(0, 5));
-
-			if (ImGui::Checkbox("Accumulate Data", &m_Raytracer.accumulate)) {
-				if (m_Raytracer.accumulate) m_Raytracer.reset_accumulation(&me::get_registry());
-			}
-
-			if (ImGui::SliderInt("Preview Samples", &m_Raytracer.preview_samples, 1, 500)) {
-				// If we lower the sample count below what we currently have, restart
-				if (m_Raytracer.get_sample_count() > m_Raytracer.preview_samples) {
-					m_Raytracer.reset_accumulation();
-				}
-			}
-
-			// --- RESOLUTION SCALE SLIDER ---
-			if (ImGui::SliderFloat("Resolution Scale", &m_Raytracer.resolution_scale, 0.1f, 1.0f, "%.2f")) {
-				int new_w = (int)(m_ViewportPanel.get_bounds().x * m_Raytracer.resolution_scale);
-				int new_h = (int)(m_ViewportPanel.get_bounds().y * m_Raytracer.resolution_scale);
-				if (new_w < 1) new_w = 1;
-				if (new_h < 1) new_h = 1;
-				m_Raytracer.resize(new_w, new_h);
-			}
-
-			if (ImGui::SliderInt("Max Bounces", &m_Raytracer.max_bounces, 1, 16)) {
-				m_Raytracer.reset_accumulation();
-			}
-
-			// --- RENDER FEATURES (toggles + presets) — applies to CPU and GPU ---
-			ImGui::Dummy(ImVec2(0, 6));
-			ImGui::Separator();
-			ImGui::TextDisabled("Render Features");
-
-			// Presets are shortcuts for the four toggles below. Noise comes from
-			// random sampling, so the lighter presets are both sharper and faster.
-			using Preset = me::systems::RenderQualityPreset;
-			if (ImGui::SmallButton("Full")) { m_Raytracer.apply_quality_preset(Preset::Full); m_Raytracer.reset_accumulation(); }
-			if (ImGui::IsItemHovered()) ImGui::SetTooltip("Everything on: GI, soft shadows, reflections, glass.\nReference quality - needs accumulation to converge.");
-			ImGui::SameLine();
-			if (ImGui::SmallButton("Lite")) { m_Raytracer.apply_quality_preset(Preset::Lite); m_Raytracer.reset_accumulation(); }
-			if (ImGui::IsItemHovered()) ImGui::SetTooltip("No GI, hard shadows; keeps mirrors + sharp glass.\nNoise-free at 1 sample, still looks ray-traced.");
-			ImGui::SameLine();
-			if (ImGui::SmallButton("Flat")) { m_Raytracer.apply_quality_preset(Preset::Flat); m_Raytracer.reset_accumulation(); }
-			if (ImGui::IsItemHovered()) ImGui::SetTooltip("Direct light + hard shadows only. Fastest, flattest, zero noise.\nBest for a simple game that just wants crisp lit shapes.");
-
-			bool feat_changed = false;
-			feat_changed |= ImGui::Checkbox("Indirect Lighting (GI)", &m_Raytracer.enable_indirect);
-			if (ImGui::IsItemHovered()) ImGui::SetTooltip("Bounced/global illumination. The biggest source of both realism\nAND noise - turning it off gives a sharp image at 1 sample.");
-			feat_changed |= ImGui::Checkbox("Soft Shadows", &m_Raytracer.enable_soft_shadows);
-			if (ImGui::IsItemHovered()) ImGui::SetTooltip("Penumbras from light size. Off = hard, crisp, noise-free shadows.");
-			feat_changed |= ImGui::Checkbox("Reflections", &m_Raytracer.enable_reflections);
-			if (ImGui::IsItemHovered()) ImGui::SetTooltip("Specular bounces on opaque surfaces (mirrors).\nMirror reflections are deterministic - sharp, no noise.");
-			feat_changed |= ImGui::Checkbox("Refraction (Glass)", &m_Raytracer.enable_refraction);
-			if (ImGui::IsItemHovered()) ImGui::SetTooltip("See-through glass. Off = glass renders as a solid matte object.");
-			if (feat_changed) m_Raytracer.reset_accumulation();
-
-			// A live hint about whether the current combo converges instantly.
-			bool noise_free = !m_Raytracer.enable_indirect && !m_Raytracer.enable_soft_shadows && m_Raytracer.aperture <= 0.0f;
-			if (noise_free) ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.5f, 1.0f), "Noise-free (sharp at 1 sample)");
-			else ImGui::TextDisabled("Needs accumulation to denoise");
-
-			// --- ENVIRONMENT (sky + ambient) — applies to CPU and GPU backends ---
-			ImGui::Dummy(ImVec2(0, 6));
-			ImGui::Separator();
-			ImGui::TextDisabled("Environment");
-
-			// Ambient fill: the occlusion-free brightness floor. 0 = true black
-			// where no direct/indirect light reaches.
-			if (ImGui::SliderFloat("Ambient Fill", &m_Raytracer.ambient_strength, 0.0f, 1.0f, "%.3f")) {
-				m_Raytracer.reset_accumulation();
-			}
-			// Sky gradient: also the background for rays that escape the scene.
-			if (ImGui::ColorEdit3("Sky Horizon", &m_Raytracer.sky_horizon_color.x)) {
-				m_Raytracer.reset_accumulation();
-			}
-			if (ImGui::ColorEdit3("Sky Zenith", &m_Raytracer.sky_zenith_color.x)) {
-				m_Raytracer.reset_accumulation();
-			}
-			// Master sky brightness. 0 = pure black background.
-			if (ImGui::SliderFloat("Sky Intensity", &m_Raytracer.sky_intensity, 0.0f, 2.0f, "%.2f")) {
-				m_Raytracer.reset_accumulation();
-			}
-			// One-click escape hatch from a black-screen / over-tweaked state.
-			if (ImGui::SmallButton("Reset Environment")) {
-				m_Raytracer.reset_environment();
-				m_Raytracer.reset_accumulation();
-			}
-
-			// --- CAMERA / LENS ---
-			ImGui::Dummy(ImVec2(0, 6));
-			ImGui::Separator();
-			ImGui::TextDisabled("Camera");
-
-			// Tonemap exposure (overall brightness before the ACES curve).
-			if (ImGui::SliderFloat("Exposure", &m_Raytracer.exposure, 0.0f, 3.0f, "%.2f")) {
-				m_Raytracer.reset_accumulation();
-			}
-			// Depth of field: 0 aperture = pinhole (all sharp); larger = more blur.
-			if (ImGui::SliderFloat("Aperture (DoF)", &m_Raytracer.aperture, 0.0f, 0.5f, "%.3f")) {
-				m_Raytracer.reset_accumulation();
-			}
-			if (ImGui::SliderFloat("Focus Distance", &m_Raytracer.focus_distance, 0.1f, 100.0f, "%.2f")) {
-				m_Raytracer.reset_accumulation();
-			}
-			// Firefly clamp: lower to suppress bright noise specks; raise above your
-			// brightest emitter so it doesn't dim the lights. 0 turns it off.
-			if (ImGui::SliderFloat("Firefly Clamp", &m_Raytracer.firefly_clamp, 0.0f, 50.0f, "%.1f")) {
-				m_Raytracer.reset_accumulation();
-			}
-
-			ImGui::Dummy(ImVec2(0, 10));
-			ImGui::Separator();
-			ImGui::Dummy(ImVec2(0, 10));
-
-			// Export Image Button
-			ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.2f, 0.6f, 0.2f, 1.0f));
-			if (ImGui::Button("Export to PNG", ImVec2(-1, 30))) {
-				m_ShowExportModal = true;
-			}
-			ImGui::PopStyleColor();
-
-			ImGui::End();
-		}
+		if ((m_SceneState == SceneState::Render || rt_play_active) && panels.raytracer_settings)
+			draw_raytracer_settings();
 
 		draw_overlays();
 		draw_modals();
@@ -706,6 +564,8 @@ namespace editor {
 			if (m_SceneState == SceneState::Edit) {
 				on_play();
 				me::set_paused(false);
+			} else if (m_SceneState == SceneState::Render) {
+				exit_render_mode(); // on_stop() would restore a Play snapshot that doesn't exist
 			} else {
 				on_stop();
 			}
@@ -1054,10 +914,7 @@ namespace editor {
 		if (m_SceneState == SceneState::Play) {
 			on_stop();
 		} else if (m_SceneState == SceneState::Render) {
-			m_Raytracer.on_stop();
-			m_SceneState = SceneState::Edit;
-			apply_frame_pacing();
-			switch_mode_layout(SceneState::Render, SceneState::Edit);
+			exit_render_mode();
 		}
 		me::scene_manager::load(vfs_path); // SceneLoadedEvent does the bookkeeping
 		me::logger::info("Opened scene: " + vfs_path);
@@ -1112,16 +969,17 @@ namespace editor {
 		}
 	}
 
-	// Shows "<scene>[*]" in the OS window title; the star marks unsaved changes.
+	// "<scene>[*] - <project> - Mini Engine" in the OS window title, like most
+	// editors; the star marks unsaved changes.
 	void EditorApp::update_window_title() {
-		std::string title = "mini-engine-raylib";
-		if (m_IsProjectLoaded && !m_CurrentScenePath.empty()) {
-			std::string scene = m_CurrentScenePath;
+		std::string title = "Mini Engine";
+		if (m_IsProjectLoaded) {
+			std::string scene = m_CurrentScenePath.empty() ? "Untitled" : m_CurrentScenePath;
 			if (auto pos = scene.find_last_of('/'); pos != std::string::npos) scene = scene.substr(pos + 1);
-			title += " - " + scene;
-			if (m_SceneDirty) title += " *";
-			if (m_SceneState == SceneState::Play)        title += "  [PLAY]";
-			else if (m_SceneState == SceneState::Render) title += "  [RENDER]";
+			if (m_SceneDirty) scene += " *";
+			title = scene + "  -  " + m_ProjectPath.filename().string() + "  -  Mini Engine";
+			if (m_SceneState == SceneState::Play)        title += "  [Playing]";
+			else if (m_SceneState == SceneState::Render) title += "  [Rendering]";
 		}
 		if (title != m_LastWindowTitle) {
 			SetWindowTitle(title.c_str());
@@ -1360,7 +1218,7 @@ namespace editor {
 					for (auto& [project, scene] : j["last_scenes"].items())
 						m_LastScenes[project] = scene.get<std::string>();
 				}
-				if (j.contains("ui_scale")) ImGui::GetIO().FontGlobalScale = j["ui_scale"].get<float>();
+				if (j.contains("ui_scale")) ui::set_ui_scale(j["ui_scale"].get<float>());
 				if (j.contains("auto_mode_layouts")) m_AutoModeLayouts = j["auto_mode_layouts"].get<bool>();
 
 				auto read_panels = [](PanelSet& p, const nlohmann::json& pj) {
@@ -1381,7 +1239,7 @@ namespace editor {
 		nlohmann::json j;
 		j["recent_projects"] = m_RecentProjects;
 		j["last_scenes"] = m_LastScenes;
-		j["ui_scale"] = ImGui::GetIO().FontGlobalScale;
+		j["ui_scale"] = ui::ui_scale();
 		j["auto_mode_layouts"] = m_AutoModeLayouts;
 
 		auto write_panels = [](const PanelSet& p) {
@@ -1415,10 +1273,10 @@ namespace editor {
 
 			// --- File Menu ---
 			if (ImGui::BeginMenu("File")) {
-				if (ImGui::MenuItem("New Scene", "Ctrl+N")) request_new_scene();
+				if (ImGui::MenuItemEx("New Scene", ICON_FA_FILE, "Ctrl+N")) request_new_scene();
 
 				// Open Scene: every .json in the project's scenes folder.
-				if (ImGui::BeginMenu("Open Scene")) {
+				if (ImGui::BeginMenuEx("Open Scene", ICON_FA_FOLDER_OPEN)) {
 					bool any = false;
 					std::filesystem::path scenes_dir = m_ProjectPath / "assets" / "scenes";
 					if (std::filesystem::exists(scenes_dir)) {
@@ -1429,7 +1287,7 @@ namespace editor {
 							any = true;
 							std::string vfs_path = "game://scenes/" + fname;
 							bool is_current = (vfs_path == m_CurrentScenePath);
-							if (ImGui::MenuItem(fname.c_str(), nullptr, is_current)) {
+							if (ImGui::MenuItemEx(fname.c_str(), ICON_FA_MOUNTAIN_SUN, nullptr, is_current)) {
 								request_open_scene(vfs_path);
 							}
 						}
@@ -1438,11 +1296,11 @@ namespace editor {
 					ImGui::EndMenu();
 				}
 
-				if (ImGui::MenuItem("Save Scene", "Ctrl+S")) save_scene();
-				if (ImGui::MenuItem("Save Scene As...", "Ctrl+Shift+S")) open_save_as_modal();
+				if (ImGui::MenuItemEx("Save Scene", ICON_FA_FLOPPY_DISK, "Ctrl+S")) save_scene();
+				if (ImGui::MenuItemEx("Save Scene As...", ICON_FA_FILE_PEN, "Ctrl+Shift+S")) open_save_as_modal();
 
 				ImGui::Separator();
-				if (ImGui::MenuItem("Export Game...")) {
+				if (ImGui::MenuItemEx("Export Game...", ICON_FA_FILE_EXPORT)) {
 					m_ShowExportGameModal = true;
 					snprintf(m_ExportGameName, sizeof(m_ExportGameName), "%s", m_ProjectPath.filename().string().c_str());
 					snprintf(m_ExportGameDir, sizeof(m_ExportGameDir), "%s", (m_ProjectPath / "export").string().c_str());
@@ -1452,18 +1310,18 @@ namespace editor {
 				}
 
 				ImGui::Separator();
-				if (ImGui::MenuItem("Exit")) request_exit();
+				if (ImGui::MenuItemEx("Exit", ICON_FA_RIGHT_FROM_BRACKET)) request_exit();
 				ImGui::EndMenu();
 			}
 
 			// --- Edit Menu ---
 			if (ImGui::BeginMenu("Edit")) {
-				if (ImGui::MenuItem("Undo", "Ctrl+Z", false, m_CommandHistory.CanUndo())) m_CommandHistory.Undo();
-				if (ImGui::MenuItem("Redo", "Ctrl+Y", false, m_CommandHistory.CanRedo())) m_CommandHistory.Redo();
+				if (ImGui::MenuItemEx("Undo", ICON_FA_ROTATE_LEFT, "Ctrl+Z", false, m_CommandHistory.CanUndo())) m_CommandHistory.Undo();
+				if (ImGui::MenuItemEx("Redo", ICON_FA_ROTATE_RIGHT, "Ctrl+Y", false, m_CommandHistory.CanRedo())) m_CommandHistory.Redo();
 				ImGui::Separator();
 				bool has_selection = m_HierarchyPanel.get_selected_entity().is_valid();
-				if (ImGui::MenuItem("Duplicate", "Ctrl+D", false, has_selection)) duplicate_selected_entity();
-				if (ImGui::MenuItem("Delete", "Del", false, has_selection)) delete_selected_entity();
+				if (ImGui::MenuItemEx("Duplicate", ICON_FA_CLONE, "Ctrl+D", false, has_selection)) duplicate_selected_entity();
+				if (ImGui::MenuItemEx("Delete", ICON_FA_TRASH_CAN, "Del", false, has_selection)) delete_selected_entity();
 				ImGui::EndMenu();
 			}
 
@@ -1474,17 +1332,18 @@ namespace editor {
 				// layout is what comes back on the next start; unsaved changes
 				// last only for this session.
 				bool render_mode = (m_SceneState == SceneState::Render);
-				if (ImGui::MenuItem(render_mode ? "Save Layout (Render)" : "Save Layout (Edit)")) {
+				if (ImGui::MenuItemEx(render_mode ? "Save Layout (Render)" : "Save Layout (Edit)", ICON_FA_FLOPPY_DISK)) {
 					save_current_layout();
 				}
-				if (ImGui::MenuItem("Reset Layout to Default")) {
+				if (ImGui::MenuItemEx("Reset Layout to Default", ICON_FA_ROTATE_LEFT)) {
 					reset_layout_to_default();
 				}
 
 				ImGui::Separator();
 				// Edit and Render each remember their own panel arrangement and
 				// swap automatically when switching modes (Play shares Edit's).
-				if (ImGui::MenuItem("Per-Mode Layouts (Auto)", nullptr, &m_AutoModeLayouts)) {
+				if (ImGui::MenuItemEx("Per-Mode Layouts (Auto)", ICON_FA_TABLE_COLUMNS, nullptr, m_AutoModeLayouts)) {
+					m_AutoModeLayouts = !m_AutoModeLayouts;
 					save_engine_config();
 				}
 
@@ -1499,13 +1358,13 @@ namespace editor {
 				ImGui::TextDisabled("UI Scale");
 				ImGui::Separator();
 
-				float current_scale = ImGui::GetIO().FontGlobalScale;
+				float current_scale = ui::ui_scale();
 				float scales[] = { 0.75f, 1.0f, 1.25f, 1.5f, 2.0f };
 				const char* scale_labels[] = { "75%", "100% (Default)", "125%", "150%", "200%" };
 
 				for (int i = 0; i < 5; ++i) {
 					if (ImGui::MenuItem(scale_labels[i], "", current_scale == scales[i])) {
-						ImGui::GetIO().FontGlobalScale = scales[i];
+						ui::set_ui_scale(scales[i]);
 						save_engine_config();
 					}
 				}
@@ -1518,12 +1377,12 @@ namespace editor {
 
 				// Lighting Toggle Checkbox
 				bool lighting = me::render::is_lighting_enabled();
-				if (ImGui::MenuItem("Lit Mode (Lighting)", nullptr, &lighting)) {
-					me::render::set_lighting_enabled(lighting);
+				if (ImGui::MenuItemEx("Lit Mode (Lighting)", ICON_FA_LIGHTBULB, nullptr, lighting)) {
+					me::render::set_lighting_enabled(!lighting);
 				}
 
-				ImGui::MenuItem("Stats Overlay", nullptr, &m_ShowStats);
-				ImGui::MenuItem("Controls", nullptr, &m_ShowControlsWindow);
+				if (ImGui::MenuItemEx("Stats Overlay", ICON_FA_CHART_SIMPLE, nullptr, m_ShowStats)) m_ShowStats = !m_ShowStats;
+				if (ImGui::MenuItemEx("Controls", ICON_FA_KEYBOARD, nullptr, m_ShowControlsWindow)) m_ShowControlsWindow = !m_ShowControlsWindow;
 
 				// Per-mode panel visibility — each mode remembers its own set, so
 				// Edit can stay a scene-building workspace and Render a film one.
@@ -1545,9 +1404,9 @@ namespace editor {
 
 			// --- Help Menu ---
 			if (ImGui::BeginMenu("Help")) {
-				ImGui::MenuItem("Controls", nullptr, &m_ShowControlsWindow);
+				if (ImGui::MenuItemEx("Controls", ICON_FA_KEYBOARD, nullptr, m_ShowControlsWindow)) m_ShowControlsWindow = !m_ShowControlsWindow;
 				ImGui::Separator();
-				if (ImGui::MenuItem("About Mini Engine Raylib")) m_ShowAboutModal = true;
+				if (ImGui::MenuItemEx("About Mini Engine", ICON_FA_CIRCLE_INFO)) m_ShowAboutModal = true;
 				ImGui::EndMenu();
 			}
 
@@ -1555,163 +1414,440 @@ namespace editor {
 		}
 	}
 
+	// ====================================================================
+	// MODE SWITCHES
+	// ====================================================================
+
+	void EditorApp::enter_render_mode() {
+		m_SceneState = SceneState::Render;
+		apply_frame_pacing(); // uncap: every frame is a raytrace sample
+		switch_mode_layout(SceneState::Edit, SceneState::Render);
+
+		// Size the path tracer to the viewport (with a fallback for the first
+		// frames, before the viewport has a size).
+		float raw_width = m_ViewportPanel.get_bounds().x;
+		float raw_height = m_ViewportPanel.get_bounds().y;
+		if (raw_width <= 0 || raw_height <= 0) {
+			raw_width = 1280.0f;
+			raw_height = 720.0f;
+		}
+		int scaled_width = std::max(1, (int)(raw_width * m_Raytracer.resolution_scale));
+		int scaled_height = std::max(1, (int)(raw_height * m_Raytracer.resolution_scale));
+
+		m_Raytracer.on_start(scaled_width, scaled_height);
+		m_Raytracer.reset_accumulation(&me::get_registry());
+	}
+
+	void EditorApp::exit_render_mode() {
+		m_Raytracer.on_stop();           // free the VRAM and vectors
+		m_SceneState = SceneState::Edit;
+		apply_frame_pacing();            // re-cap to the monitor refresh
+		switch_mode_layout(SceneState::Render, SceneState::Edit);
+	}
+
+	// ====================================================================
+	// TOOLBAR: transform tools (left), mode controls (center), mode badge
+	// (right). A fixed bar under the menu, not a dockable panel.
+	// ====================================================================
+
 	void EditorApp::draw_toolbar() {
-		ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, ImVec2(0, 0));
-		ImGui::SetNextWindowBgAlpha(0.0f);
+		using namespace ui;
+		const float pad_y = 6.0f;
+		const float bar_h = ImGui::GetFrameHeight() + pad_y * 2.0f;
 
-		// Create the toolbar window
-		ImGui::Begin("##Toolbar", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-
-		float button_size = 26.0f;
-
-		// ==========================================
-		// GIZMO CONTROLS (Left Aligned)
-		// ==========================================
-		bool can_edit = (m_SceneState == SceneState::Edit);
-		if (!can_edit) ImGui::BeginDisabled();
-
-		// Translate (T)
-		ImGui::PushStyleColor(ImGuiCol_Button, m_GizmoType == ImGuizmo::TRANSLATE ? ImVec4(0.2f, 0.6f, 0.9f, 1.0f) : ImVec4(0.16f, 0.16f, 0.21f, 1.0f));
-		if (ImGui::Button("T", ImVec2(button_size, button_size))) m_GizmoType = ImGuizmo::TRANSLATE;
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, pad_y));
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+		ImGui::PushStyleColor(ImGuiCol_WindowBg, col::chrome);
+		const bool open = ImGui::BeginViewportSideBar("##Toolbar", ImGui::GetMainViewport(), ImGuiDir_Up, bar_h,
+			ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 		ImGui::PopStyleColor();
-		ImGui::SameLine(0, 5);
+		ImGui::PopStyleVar(2);
 
-		// Rotate (R)
-		ImGui::PushStyleColor(ImGuiCol_Button, m_GizmoType == ImGuizmo::ROTATE ? ImVec4(0.2f, 0.6f, 0.9f, 1.0f) : ImVec4(0.16f, 0.16f, 0.21f, 1.0f));
-		if (ImGui::Button("R", ImVec2(button_size, button_size))) m_GizmoType = ImGuizmo::ROTATE;
-		ImGui::PopStyleColor();
-		ImGui::SameLine(0, 5);
+		if (open) {
+			const ImGuiStyle& style = ImGui::GetStyle();
+			const float frame_h = ImGui::GetFrameHeight();
+			ImDrawList* dl = ImGui::GetWindowDrawList();
+			const ImVec2 wpos = ImGui::GetWindowPos();
+			const ImVec2 wsize = ImGui::GetWindowSize();
+			dl->AddLine(ImVec2(wpos.x, wpos.y + wsize.y - 1.0f), ImVec2(wpos.x + wsize.x, wpos.y + wsize.y - 1.0f),
+				ImGui::GetColorU32(col::border));
 
-		// Scale (S)
-		ImGui::PushStyleColor(ImGuiCol_Button, m_GizmoType == ImGuizmo::SCALE ? ImVec4(0.2f, 0.6f, 0.9f, 1.0f) : ImVec4(0.16f, 0.16f, 0.21f, 1.0f));
-		if (ImGui::Button("S", ImVec2(button_size, button_size))) m_GizmoType = ImGuizmo::SCALE;
-		ImGui::PopStyleColor();
+			auto width_of = [&](const char* label) {
+				return ImGui::CalcTextSize(label, nullptr, true).x + style.FramePadding.x * 2.0f;
+			};
+			auto center_group = [&](float group_w) {
+				ImGui::SameLine(std::floor((ImGui::GetWindowWidth() - group_w) * 0.5f));
+			};
 
-		if (!can_edit) ImGui::EndDisabled();
-
-		// ==========================================
-		// MAIN STATE CONTROLS (Center Aligned)
-		// ==========================================
-		if (m_SceneState == SceneState::Edit) {
-
-			// Layout: [ PLAY ] [ RENDER ]
-			float total_width = 60.0f + 5.0f + 60.0f;
-			ImGui::SameLine((ImGui::GetWindowContentRegionMax().x * 0.5f) - (total_width * 0.5f));
-
-			// PLAY Button
-			ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.2f, 0.7f, 0.2f, 1.0f));
-			if (ImGui::Button("PLAY", ImVec2(60, button_size))) {
-				m_SceneState = SceneState::Play;
-				on_play();
-				me::set_paused(false);
+			// --- Transform tools (left) ---
+			struct Tool { int type; const char* icon; const char* name; const char* key; };
+			static const Tool tools[] = {
+				{ -1,                  ICON_FA_ARROW_POINTER,                      "Select",  "Q" },
+				{ ImGuizmo::TRANSLATE, ICON_FA_ARROWS_UP_DOWN_LEFT_RIGHT,          "Move",    "W" },
+				{ ImGuizmo::ROTATE,    ICON_FA_ROTATE,                             "Rotate",  "R" },
+				{ ImGuizmo::SCALE,     ICON_FA_UP_RIGHT_AND_DOWN_LEFT_FROM_CENTER, "Scale",   "S" },
+			};
+			const bool can_edit = (m_SceneState == SceneState::Edit);
+			if (!can_edit) ImGui::BeginDisabled();
+			for (int i = 0; i < IM_ARRAYSIZE(tools); ++i) {
+				if (i > 0) ImGui::SameLine(0.0f, 2.0f);
+				if (icon_button(tools[i].icon, m_GizmoType == tools[i].type)) m_GizmoType = tools[i].type;
+				tooltip(tools[i].name, tools[i].key);
 			}
-			ImGui::PopStyleColor();
+			if (!can_edit) ImGui::EndDisabled();
 
-			ImGui::SameLine(0, 5);
+			// --- Mode controls (center) ---
+			if (m_SceneState == SceneState::Edit) {
+				const char* play_label = m_RaytracePlayMode ? ICON_FA_PLAY "  Play  (path traced)" : ICON_FA_PLAY "  Play";
+				const char* render_label = ICON_FA_CAMERA "  Render";
+				const float caret_w = frame_h * 0.85f;
+				center_group(width_of(play_label) + 1.0f + caret_w + 10.0f + width_of(render_label));
 
-			// RENDER Button
-			ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.5f, 0.2f, 0.8f, 1.0f));
-			if (ImGui::Button("RENDER", ImVec2(60, button_size))) {
-				m_SceneState = SceneState::Render;
-				apply_frame_pacing(); // uncap: every frame is a raytrace sample
-				switch_mode_layout(SceneState::Edit, SceneState::Render);
+				if (button(play_label, Kind::Success)) {
+					on_play();
+					me::set_paused(false);
+				}
+				tooltip(m_RaytracePlayMode ? "Play the scene through the path tracer" : "Play the scene", "Ctrl+P");
 
-				// Get the raw bounds of the viewport
-				float raw_width = m_ViewportPanel.get_bounds().x;
-				float raw_height = m_ViewportPanel.get_bounds().y;
-
-				// Fallback in case the viewport isn't initialized properly yet
-				if (raw_width <= 0 || raw_height <= 0) {
-					raw_width = 1280.0f;
-					raw_height = 720.0f;
+				// Play options: which renderer Play uses.
+				ImGui::SameLine(0.0f, 1.0f);
+				if (button(ICON_FA_CARET_DOWN "##PlayOptions", Kind::Success, ImVec2(caret_w, 0.0f)))
+					ImGui::OpenPopup("##PlayOptionsPopup");
+				tooltip("Play options");
+				if (ImGui::BeginPopup("##PlayOptionsPopup")) {
+					ImGui::TextDisabled("Play renders with");
+					if (ImGui::RadioButton("Rasterizer (real-time)", !m_RaytracePlayMode)) m_RaytracePlayMode = false;
+					if (ImGui::RadioButton("Path tracer (low resolution)", m_RaytracePlayMode)) m_RaytracePlayMode = true;
+					ImGui::Spacing();
+					ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 260.0f);
+					ImGui::TextDisabled("The path tracer uses the Raytracer Settings' resolution scale; "
+						"tune samples per frame there while playing.");
+					ImGui::PopTextWrapPos();
+					ImGui::EndPopup();
 				}
 
-				// Apply the resolution scale
-				int scaled_width = (int)(raw_width * m_Raytracer.resolution_scale);
-				int scaled_height = (int)(raw_height * m_Raytracer.resolution_scale);
+				ImGui::SameLine(0.0f, 10.0f);
+				if (button(render_label, Kind::Primary)) enter_render_mode();
+				tooltip("Path-trace the scene in the viewport, then export images or animations");
 
-				// Safeguard against 0-pixel rendering
-				if (scaled_width < 1) scaled_width = 1;
-				if (scaled_height < 1) scaled_height = 1;
+			} else if (m_SceneState == SceneState::Play) {
+				const bool is_paused = me::is_paused();
+				const char* stop_label = ICON_FA_STOP "  Stop";
+				const char* pause_label = is_paused ? ICON_FA_PLAY "  Resume" : ICON_FA_PAUSE "  Pause";
+				const float step_w = frame_h + 6.0f;
+				center_group(width_of(stop_label) + 6.0f + width_of(pause_label) + 6.0f + step_w);
 
-				m_Raytracer.on_start(scaled_width, scaled_height);
-				m_Raytracer.reset_accumulation(&me::get_registry());
+				if (button(stop_label, Kind::Danger)) on_stop();
+				tooltip("Stop and restore the scene", "Ctrl+P");
+
+				ImGui::SameLine(0.0f, 6.0f);
+				if (button(pause_label, is_paused ? Kind::Success : Kind::Warning)) {
+					me::set_paused(!is_paused);
+					me::get_event_bus().publish<me::events::PauseStateChangedEvent>(!is_paused);
+				}
+
+				ImGui::SameLine(0.0f, 6.0f);
+				if (!is_paused) ImGui::BeginDisabled();
+				if (button(ICON_FA_FORWARD_STEP "##Step", Kind::Secondary, ImVec2(step_w, 0.0f))) me::step(1);
+				if (!is_paused) ImGui::EndDisabled();
+				tooltip("Advance one frame (while paused)");
+
+			} else if (m_SceneState == SceneState::Render) {
+				const char* stop_label = ICON_FA_STOP "  Stop Render";
+				const char* export_label = ICON_FA_IMAGE "  Export Image...";
+				const float progress_w = 190.0f * ui_scale();
+				center_group(width_of(stop_label) + 8.0f + progress_w + 8.0f + width_of(export_label));
+
+				if (button(stop_label, Kind::Danger)) exit_render_mode();
+				tooltip("Back to editing");
+
+				// Accumulation progress: noise falls as samples add up.
+				ImGui::SameLine(0.0f, 8.0f);
+				const int done = m_Raytracer.get_sample_count();
+				const int target = std::max(1, m_Raytracer.preview_samples);
+				char overlay[64];
+				if (m_Raytracer.accumulate) snprintf(overlay, sizeof(overlay), "%d / %d samples", done, target);
+				else snprintf(overlay, sizeof(overlay), "Live (accumulation off)");
+				const float fraction = m_Raytracer.accumulate ? std::min(1.0f, (float)done / (float)target) : 0.0f;
+				ImGui::PushStyleColor(ImGuiCol_FrameBg, col::field);
+				ImGui::ProgressBar(fraction, ImVec2(progress_w, frame_h), overlay);
+				ImGui::PopStyleColor();
+				tooltip("Samples accumulated for the preview: it keeps refining while the view is still");
+
+				ImGui::SameLine(0.0f, 8.0f);
+				if (button(export_label, Kind::Primary)) m_ShowExportModal = true;
+				tooltip("Render the current view at high resolution and save it as a PNG");
 			}
-			ImGui::PopStyleColor();
 
-			// Path-traced play: the next PLAY renders through the raytracer.
-			ImGui::SameLine(0, 10);
-			ImGui::Checkbox("RT", &m_RaytracePlayMode);
-			if (ImGui::IsItemHovered())
-				ImGui::SetTooltip("Path trace Play mode (real-time, retro resolutions).\nUses the Raytracer Settings' resolution scale; tune samples/frame\nin the Raytracer Settings panel while playing.");
-
-		} else if (m_SceneState == SceneState::Play) {
-
-			// Layout: [ STOP ] [ PAUSE/RESUME ] [ STEP ]
-			float total_width = 60.0f + 5.0f + 60.0f + 5.0f + 60.0f;
-			ImGui::SameLine((ImGui::GetWindowContentRegionMax().x * 0.5f) - (total_width * 0.5f));
-
-			// STOP Button
-			ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.7f, 0.2f, 0.2f, 1.0f));
-			if (ImGui::Button("STOP", ImVec2(60, button_size))) {
-				on_stop();
-				m_SceneState = SceneState::Edit; // Return to Edit mode
+			// --- Mode badge (right) ---
+			const char* mode_label = "EDIT";
+			ImVec4 mode_col = col::text_dim;
+			const char* hint = nullptr;
+			if (m_SceneState == SceneState::Play) {
+				mode_label = "PLAYING";
+				mode_col = col::success;
+				hint = m_PlaytestFocused ? "Esc gives the mouse back to the editor" : "Click the viewport to control the game";
+			} else if (m_SceneState == SceneState::Render) {
+				mode_label = "RENDERING";
+				mode_col = col::accent_text;
 			}
-			ImGui::PopStyleColor();
 
-			ImGui::SameLine(0, 5);
-
-			// PAUSE/RESUME Button
-			bool is_paused = me::is_paused();
-			ImGui::PushStyleColor(ImGuiCol_Button, is_paused ? ImVec4(0.2f, 0.6f, 0.9f, 1.0f) : ImVec4(0.8f, 0.6f, 0.1f, 1.0f));
-			if (ImGui::Button(is_paused ? "RESUME" : "PAUSE", ImVec2(60, button_size))) {
-				me::set_paused(!is_paused);
-				me::get_event_bus().publish<me::events::PauseStateChangedEvent>(!is_paused);
+			ImGui::PushFont(nullptr, kFontSizeSmall);
+			const ImVec2 text_sz = ImGui::CalcTextSize(mode_label);
+			const float pill_pad = 10.0f;
+			const float pill_w = text_sz.x + pill_pad * 2.0f;
+			const float pill_x = ImGui::GetWindowWidth() - style.WindowPadding.x - pill_w;
+			if (hint) {
+				const float hint_w = ImGui::CalcTextSize(hint).x;
+				ImGui::SameLine(pill_x - 12.0f - hint_w);
+				ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (frame_h - ImGui::GetTextLineHeight()) * 0.5f);
+				ImGui::TextColored(col::text_faint, "%s", hint);
 			}
-			ImGui::PopStyleColor();
+			ImGui::SameLine(pill_x);
+			const ImVec2 p = ImGui::GetCursorScreenPos();
+			const float pill_h = std::floor(frame_h * 0.78f);
+			const ImVec2 pmin(p.x, std::floor(wpos.y + (wsize.y - pill_h) * 0.5f));
+			const ImVec2 pmax(p.x + pill_w, pmin.y + pill_h);
+			dl->AddRectFilled(pmin, pmax, ImGui::GetColorU32(col::alpha(mode_col, 0.14f)), pill_h * 0.5f);
+			dl->AddRect(pmin, pmax, ImGui::GetColorU32(col::alpha(mode_col, 0.55f)), pill_h * 0.5f);
+			dl->AddText(ImVec2(pmin.x + pill_pad, pmin.y + (pill_h - text_sz.y) * 0.5f), ImGui::GetColorU32(mode_col), mode_label);
+			ImGui::PopFont();
+			ImGui::Dummy(ImVec2(pill_w, 1.0f));
+		}
+		ImGui::End();
+	}
 
-			ImGui::SameLine(0, 5);
+	// ====================================================================
+	// STATUS BAR: scene + unsaved marker and selection (left), counters
+	// (right). Fixed at the bottom of the window.
+	// ====================================================================
 
-			// STEP Button
-			if (!is_paused) ImGui::BeginDisabled();
-			ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.3f, 0.3f, 0.3f, 1.0f));
-			if (ImGui::Button("STEP", ImVec2(60, button_size))) {
-				me::step(1);
+	void EditorApp::draw_status_bar() {
+		using namespace ui;
+		ImGui::PushFont(nullptr, kFontSizeSmall);
+		const float bar_h = ImGui::GetTextLineHeight() + 10.0f;
+		ImGui::PopFont();
+
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 5.0f));
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+		ImGui::PushStyleColor(ImGuiCol_WindowBg, col::chrome);
+		const bool open = ImGui::BeginViewportSideBar("##StatusBar", ImGui::GetMainViewport(), ImGuiDir_Down, bar_h,
+			ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoNav);
+		ImGui::PopStyleColor();
+		ImGui::PopStyleVar(2);
+
+		if (open) {
+			ImGui::PushFont(nullptr, kFontSizeSmall);
+			const ImVec2 wpos = ImGui::GetWindowPos();
+			ImGui::GetWindowDrawList()->AddLine(wpos, ImVec2(wpos.x + ImGui::GetWindowWidth(), wpos.y), ImGui::GetColorU32(col::border));
+
+			// Scene file + unsaved marker.
+			std::string scene = m_CurrentScenePath.empty() ? "Untitled scene" : m_CurrentScenePath;
+			if (auto pos = scene.find_last_of('/'); pos != std::string::npos) scene = scene.substr(pos + 1);
+			ImGui::TextColored(col::text_faint, ICON_FA_FILE);
+			ImGui::SameLine(0.0f, 6.0f);
+			ImGui::TextColored(col::text_dim, "%s", scene.c_str());
+			if (m_SceneDirty) {
+				ImGui::SameLine(0.0f, 10.0f);
+				ImGui::TextColored(col::warning, ICON_FA_CIRCLE_DOT "  Unsaved changes");
+				tooltip("Save with Ctrl+S");
 			}
-			ImGui::PopStyleColor();
-			if (!is_paused) ImGui::EndDisabled();
 
-		} else if (m_SceneState == SceneState::Render) {
-
-			// Layout: [ STOP RENDER ]
-			float total_width = 100.0f;
-			ImGui::SameLine((ImGui::GetWindowContentRegionMax().x * 0.5f) - (total_width * 0.5f));
-
-			// STOP RENDER Button
-			ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.7f, 0.2f, 0.2f, 1.0f));
-			if (ImGui::Button("STOP RENDER", ImVec2(100, button_size))) {
-				m_Raytracer.on_stop();           // Free the VRAM and vectors
-				m_SceneState = SceneState::Edit; // Return to Edit mode safely
-				apply_frame_pacing();            // re-cap to the monitor refresh
-				switch_mode_layout(SceneState::Render, SceneState::Edit);
+			// Selection.
+			me::Entity selected = m_HierarchyPanel.get_selected_entity();
+			if (selected.is_valid()) {
+				std::string name = "Entity";
+				if (auto* tag = selected.try_get_component<me::components::TagComponent>())
+					if (!tag->name.empty()) name = tag->name;
+				ImGui::SameLine(0.0f, 24.0f);
+				ImGui::TextColored(col::text_faint, ICON_FA_ARROW_POINTER);
+				ImGui::SameLine(0.0f, 6.0f);
+				ImGui::TextColored(col::text_dim, "%s", name.c_str());
 			}
-			ImGui::PopStyleColor();
+
+			// Counters (right-aligned).
+			int entity_count = 0;
+			for (auto e : me::get_registry().view<me::components::TransformComponent>()) { (void)e; ++entity_count; }
+			char right[160];
+			if (m_SceneState == SceneState::Render) {
+				snprintf(right, sizeof(right), "%s  %dx%d     %d entities     %d FPS",
+					m_Raytracer.current_backend == me::systems::RenderBackend::GPU ? "GPU" : "CPU",
+					m_Raytracer.get_width(), m_Raytracer.get_height(), entity_count, GetFPS());
+			} else {
+				snprintf(right, sizeof(right), "%d entities     %d FPS  (%.1f ms)", entity_count, GetFPS(), GetFrameTime() * 1000.0f);
+			}
+			const float right_w = ImGui::CalcTextSize(right).x;
+			ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - right_w);
+			ImGui::TextColored(col::text_faint, "%s", right);
+			ImGui::PopFont();
+		}
+		ImGui::End();
+	}
+
+	// ====================================================================
+	// RAYTRACER SETTINGS (Render mode and path-traced Play)
+	// ====================================================================
+
+	void EditorApp::draw_raytracer_settings() {
+		using namespace ui;
+		ImGui::Begin("Raytracer Settings");
+		const bool rt_play_active = (m_SceneState == SceneState::Play && m_RaytracePlayMode);
+
+		// --- Path-traced Play (real-time) ---
+		if (rt_play_active) {
+			if (section_header("##RtPlay", ICON_FA_GAMEPAD, "Path-Traced Play")) {
+				if (begin_properties("##RtPlayProps")) {
+					property("Samples / Frame", "Paths traced per pixel each frame. Noise falls with the square root;\nlower the Resolution Scale to afford more.");
+					ImGui::SliderInt("##SamplesPerFrame", &m_Raytracer.play_samples_per_frame, 1, 64);
+					property("Lock Noise", "Reuse the same sample seeds every frame: residual noise becomes a\nstable dither pattern instead of animated static.");
+					ImGui::Checkbox("##LockNoise", &m_Raytracer.lock_noise_pattern);
+					end_properties();
+				}
+				ImGui::Spacing();
+			}
 		}
 
-		// Mode badge (right-aligned): mirrors the viewport frame color.
-		const char* mode_label = "EDIT";
-		ImVec4 mode_col = ImVec4(0.62f, 0.62f, 0.62f, 1.0f);
-		if (m_SceneState == SceneState::Play) {
-			// Tell the user how to hand input to the game vs. back to the editor.
-			mode_label = m_PlaytestFocused ? "PLAYING  (Esc to release)" : "PLAYING  (click viewport)";
-			mode_col = ImVec4(0.35f, 0.8f, 0.45f, 1.0f);
+		// --- Sampling ---
+		if (section_header("##Sampling", ICON_FA_SLIDERS, "Sampling")) {
+			if (begin_properties("##SamplingProps")) {
+				property("Backend");
+				const char* backend_names[] = { "CPU path tracer", "GPU compute shader" };
+				int current_backend = (int)m_Raytracer.current_backend;
+				if (ImGui::Combo("##Backend", &current_backend, backend_names, IM_ARRAYSIZE(backend_names))) {
+					m_Raytracer.current_backend = (me::systems::RenderBackend)current_backend;
+					m_Raytracer.reset_accumulation(&me::get_registry());
+				}
+
+				property("Progress");
+				const int done = m_Raytracer.get_sample_count();
+				const int target = std::max(1, m_Raytracer.preview_samples);
+				char overlay[48];
+				snprintf(overlay, sizeof(overlay), "%d / %d", done, target);
+				ImGui::ProgressBar(std::min(1.0f, (float)done / (float)target), ImVec2(-FLT_MIN, 0.0f), overlay);
+
+				property("Accumulate", "Average samples over frames while the view is still.\nOff: every frame is a fresh, noisy sample.");
+				if (ImGui::Checkbox("##Accumulate", &m_Raytracer.accumulate)) {
+					if (m_Raytracer.accumulate) m_Raytracer.reset_accumulation(&me::get_registry());
+				}
+
+				property("Preview Samples", "How many samples the preview accumulates before it stops refining.");
+				if (ImGui::SliderInt("##PreviewSamples", &m_Raytracer.preview_samples, 1, 500)) {
+					// Lowering the target below what's accumulated restarts it.
+					if (m_Raytracer.get_sample_count() > m_Raytracer.preview_samples) {
+						m_Raytracer.reset_accumulation();
+					}
+				}
+
+				property("Resolution Scale", "Renders below the viewport resolution: faster, blockier.");
+				if (ImGui::SliderFloat("##ResolutionScale", &m_Raytracer.resolution_scale, 0.1f, 1.0f, "%.2f")) {
+					int new_w = std::max(1, (int)(m_ViewportPanel.get_bounds().x * m_Raytracer.resolution_scale));
+					int new_h = std::max(1, (int)(m_ViewportPanel.get_bounds().y * m_Raytracer.resolution_scale));
+					m_Raytracer.resize(new_w, new_h);
+				}
+
+				property("Max Bounces", "Light bounces per path. More = brighter interiors and deeper glass, slower.");
+				if (ImGui::SliderInt("##MaxBounces", &m_Raytracer.max_bounces, 1, 16)) {
+					m_Raytracer.reset_accumulation();
+				}
+				end_properties();
+			}
+			ImGui::Spacing();
 		}
-		if (m_SceneState == SceneState::Render) { mode_label = "RENDERING"; mode_col = ImVec4(0.72f, 0.45f, 0.95f, 1.0f); }
-		ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - ImGui::CalcTextSize(mode_label).x - 14.0f);
-		ImGui::TextColored(mode_col, "%s", mode_label);
+
+		// --- Render features (toggles + presets), CPU and GPU ---
+		if (section_header("##Features", ICON_FA_WAND_MAGIC_SPARKLES, "Features")) {
+			// Presets are shortcuts for the four toggles below. Noise comes from
+			// random sampling, so the lighter presets are both sharper and faster.
+			using Preset = me::systems::RenderQualityPreset;
+			struct PresetButton { const char* label; Preset preset; const char* tip; };
+			static const PresetButton presets[] = {
+				{ "Full", Preset::Full, "Everything on: GI, soft shadows, reflections, glass.\nReference quality - needs accumulation to converge." },
+				{ "Lite", Preset::Lite, "No GI, hard shadows; keeps mirrors and sharp glass.\nNoise-free at 1 sample, still looks ray-traced." },
+				{ "Flat", Preset::Flat, "Direct light and hard shadows only. Fastest, flattest, zero noise.\nBest for a simple game that just wants crisp lit shapes." },
+			};
+			const float label_w = 70.0f;
+			ImGui::AlignTextToFramePadding();
+			ImGui::TextColored(col::text_dim, "Preset");
+			const float preset_w = (ImGui::GetContentRegionAvail().x - label_w - ImGui::GetStyle().ItemSpacing.x * 2.0f) / 3.0f;
+			for (int i = 0; i < IM_ARRAYSIZE(presets); ++i) {
+				if (i == 0) ImGui::SameLine(label_w);
+				else ImGui::SameLine();
+				if (button(presets[i].label, Kind::Secondary, ImVec2(std::max(40.0f, preset_w), 0.0f))) {
+					m_Raytracer.apply_quality_preset(presets[i].preset);
+					m_Raytracer.reset_accumulation();
+				}
+				tooltip(presets[i].tip);
+			}
+
+			if (begin_properties("##FeatureProps")) {
+				bool changed = false;
+				property("Global Illumination", "Bounced light. The biggest source of both realism and noise:\nturning it off gives a sharp image at 1 sample.");
+				changed |= ImGui::Checkbox("##GI", &m_Raytracer.enable_indirect);
+				property("Soft Shadows", "Penumbras from the light's size. Off = hard, crisp, noise-free shadows.");
+				changed |= ImGui::Checkbox("##SoftShadows", &m_Raytracer.enable_soft_shadows);
+				property("Reflections", "Specular bounces on opaque surfaces (mirrors).\nMirror reflections are deterministic: sharp, no noise.");
+				changed |= ImGui::Checkbox("##Reflections", &m_Raytracer.enable_reflections);
+				property("Refraction", "See-through glass. Off = glass renders as a solid matte object.");
+				changed |= ImGui::Checkbox("##Refraction", &m_Raytracer.enable_refraction);
+				if (changed) m_Raytracer.reset_accumulation();
+				end_properties();
+			}
+
+			// Whether the current combination converges at once.
+			const bool noise_free = !m_Raytracer.enable_indirect && !m_Raytracer.enable_soft_shadows && m_Raytracer.aperture <= 0.0f;
+			if (noise_free) ImGui::TextColored(col::success, ICON_FA_CIRCLE_CHECK "  Noise-free: sharp at 1 sample");
+			else ImGui::TextColored(col::text_faint, ICON_FA_CIRCLE_INFO "  Needs accumulation to clean up");
+			ImGui::Spacing();
+		}
+
+		// --- Environment (sky + ambient) ---
+		if (section_header("##Environment", ICON_FA_CLOUD_SUN, "Environment")) {
+			if (begin_properties("##EnvironmentProps")) {
+				// Ambient fill: the occlusion-free brightness floor. 0 = true black
+				// where no direct or indirect light reaches.
+				property("Ambient Fill", "Brightness floor where no light reaches. 0 = true black.");
+				if (ImGui::SliderFloat("##AmbientFill", &m_Raytracer.ambient_strength, 0.0f, 1.0f, "%.3f")) m_Raytracer.reset_accumulation();
+				// Sky gradient: also the background for rays that escape the scene.
+				property("Sky Horizon");
+				if (ImGui::ColorEdit3("##SkyHorizon", &m_Raytracer.sky_horizon_color.x)) m_Raytracer.reset_accumulation();
+				property("Sky Zenith");
+				if (ImGui::ColorEdit3("##SkyZenith", &m_Raytracer.sky_zenith_color.x)) m_Raytracer.reset_accumulation();
+				property("Sky Intensity", "Sky brightness; it also lights the scene. 0 = black background.");
+				if (ImGui::SliderFloat("##SkyIntensity", &m_Raytracer.sky_intensity, 0.0f, 2.0f, "%.2f")) m_Raytracer.reset_accumulation();
+				end_properties();
+			}
+			// One-click escape hatch from a black-screen / over-tweaked state.
+			if (button(ICON_FA_ROTATE_LEFT "  Reset Environment", Kind::Ghost)) {
+				m_Raytracer.reset_environment();
+				m_Raytracer.reset_accumulation();
+			}
+			ImGui::Spacing();
+		}
+
+		// --- Camera & lens ---
+		if (section_header("##CameraLens", ICON_FA_CAMERA, "Camera & Lens")) {
+			if (begin_properties("##CameraLensProps")) {
+				property("Exposure", "Overall brightness before the tone curve.");
+				if (ImGui::SliderFloat("##Exposure", &m_Raytracer.exposure, 0.0f, 3.0f, "%.2f")) m_Raytracer.reset_accumulation();
+				property("Aperture", "Depth of field: 0 = pinhole (all sharp); larger = more blur.\nClick an object in the viewport to focus on it.");
+				if (ImGui::SliderFloat("##Aperture", &m_Raytracer.aperture, 0.0f, 0.5f, "%.3f")) m_Raytracer.reset_accumulation();
+				property("Focus Distance");
+				if (ImGui::SliderFloat("##FocusDistance", &m_Raytracer.focus_distance, 0.1f, 100.0f, "%.2f")) m_Raytracer.reset_accumulation();
+				// Firefly clamp: lower to suppress bright specks; raise above the
+				// brightest emitter so it doesn't dim the lights. 0 turns it off.
+				property("Firefly Clamp", "Caps very bright samples (fireflies). Keep it above your brightest\nemitter so lights aren't dimmed; 0 turns it off.");
+				if (ImGui::SliderFloat("##FireflyClamp", &m_Raytracer.firefly_clamp, 0.0f, 50.0f, "%.1f")) m_Raytracer.reset_accumulation();
+				end_properties();
+			}
+			ImGui::Spacing();
+		}
+
+		ImGui::Spacing();
+		if (button(ICON_FA_IMAGE "  Export Image...", Kind::Primary, ImVec2(-FLT_MIN, ImGui::GetFrameHeight() + 6.0f))) {
+			m_ShowExportModal = true;
+		}
 
 		ImGui::End();
-		ImGui::PopStyleVar(1);
 	}
 
 	void EditorApp::draw_overlays() {
@@ -1755,19 +1891,34 @@ namespace editor {
 	}
 
 	void EditorApp::draw_modals() {
+		using namespace ui;
+		const float s = ui_scale();
+		const ImVec2 button_size(120.0f * s, 0.0f);
+
 		// Center modals on the screen
 		ImGui::SetNextWindowPos(ImVec2(GetScreenWidth() / 2.0f, GetScreenHeight() / 2.0f), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+
+		// Scene-name prompt shared by New Scene and Save As: the field has focus
+		// when the dialog opens, Enter confirms and Escape cancels.
+		auto scene_name_field = [&](const char* id) {
+			dim_text("Scene name");
+			if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+			ImGui::SetNextItemWidth(300.0f * s);
+			const bool entered = ImGui::InputText(id, m_NewSceneInput, sizeof(m_NewSceneInput), ImGuiInputTextFlags_EnterReturnsTrue);
+			ImGui::PushFont(nullptr, kFontSizeSmall);
+			ImGui::TextColored(col::text_faint, "Saved in assets/scenes/");
+			ImGui::PopFont();
+			ImGui::Spacing();
+			return entered && m_NewSceneInput[0] != '\0';
+		};
 
 		// ==========================================
 		// CREATE NEW SCENE MODAL
 		// ==========================================
-		if (m_ShowNewSceneModal) ImGui::OpenPopup("Create New Scene");
-		if (ImGui::BeginPopupModal("Create New Scene", &m_ShowNewSceneModal, ImGuiWindowFlags_AlwaysAutoResize)) {
-			ImGui::Text("Enter scene name:");
-			ImGui::InputText("##SceneName", m_NewSceneInput, sizeof(m_NewSceneInput));
-			ImGui::Dummy(ImVec2(0, 10));
-
-			if (ImGui::Button("Create", ImVec2(120, 0))) {
+		if (m_ShowNewSceneModal) ImGui::OpenPopup("New Scene");
+		if (ImGui::BeginPopupModal("New Scene", &m_ShowNewSceneModal, ImGuiWindowFlags_AlwaysAutoResize)) {
+			const bool entered = scene_name_field("##SceneName");
+			if (button("Create", Kind::Primary, button_size) || entered) {
 				std::string filename = std::string(m_NewSceneInput);
 				if (filename.find(".json") == std::string::npos) filename += ".json";
 				m_CurrentScenePath = "game://scenes/" + filename;
@@ -1778,7 +1929,10 @@ namespace editor {
 				ImGui::CloseCurrentPopup();
 			}
 			ImGui::SameLine();
-			if (ImGui::Button("Cancel", ImVec2(120, 0))) { m_ShowNewSceneModal = false; ImGui::CloseCurrentPopup(); }
+			if (button("Cancel", Kind::Secondary, button_size) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+				m_ShowNewSceneModal = false;
+				ImGui::CloseCurrentPopup();
+			}
 			ImGui::EndPopup();
 		}
 
@@ -1787,11 +1941,8 @@ namespace editor {
 		// ==========================================
 		if (m_ShowSaveAsModal) ImGui::OpenPopup("Save Scene As");
 		if (ImGui::BeginPopupModal("Save Scene As", &m_ShowSaveAsModal, ImGuiWindowFlags_AlwaysAutoResize)) {
-			ImGui::Text("Enter scene name:");
-			ImGui::InputText("##SaveAsName", m_NewSceneInput, sizeof(m_NewSceneInput));
-			ImGui::Dummy(ImVec2(0, 10));
-
-			if (ImGui::Button("Save", ImVec2(120, 0))) {
+			const bool entered = scene_name_field("##SaveAsName");
+			if (button(ICON_FA_FLOPPY_DISK "  Save", Kind::Primary, button_size) || entered) {
 				std::string filename = std::string(m_NewSceneInput);
 				if (filename.find(".json") == std::string::npos) filename += ".json";
 				m_CurrentScenePath = "game://scenes/" + filename;
@@ -1805,7 +1956,7 @@ namespace editor {
 				if (m_PendingAction != PendingAction::None) perform_pending_action();
 			}
 			ImGui::SameLine();
-			if (ImGui::Button("Cancel", ImVec2(120, 0))) {
+			if (button("Cancel", Kind::Secondary, button_size) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
 				// Cancelling Save As also cancels any action that was waiting on it.
 				m_PendingAction = PendingAction::None;
 				m_ShowSaveAsModal = false;
@@ -1818,78 +1969,114 @@ namespace editor {
 		// EXPORT GAME MODAL
 		// ==========================================
 		if (m_ShowExportGameModal) ImGui::OpenPopup("Export Game");
-		if (ImGui::BeginPopupModal("Export Game", &m_ShowExportGameModal, ImGuiWindowFlags_AlwaysAutoResize)) {
-			ImGui::TextDisabled("Packages the prebuilt game runtime together with this project's");
-			ImGui::TextDisabled("assets into a standalone folder. No compilation involved.");
-			ImGui::Dummy(ImVec2(0, 6));
+		// Fixed width (the property grid needs one), height fits the content.
+		ImGui::SetNextWindowSize(ImVec2(500.0f * s, 0.0f));
+		if (ImGui::BeginPopupModal("Export Game", &m_ShowExportGameModal, ImGuiWindowFlags_NoResize)) {
+			ImGui::PushTextWrapPos(0.0f);
+			dim_text("Packages the prebuilt game runtime together with this project's assets "
+				"into a standalone folder. No compilation involved.");
+			ImGui::PopTextWrapPos();
+			ImGui::Spacing();
 
-			ImGui::InputText("Game Name", m_ExportGameName, sizeof(m_ExportGameName));
+			if (begin_properties("##ExportGameProps")) {
+				property("Game Name");
+				ImGui::InputText("##GameName", m_ExportGameName, sizeof(m_ExportGameName));
 
-			ImGui::InputText("Output Folder", m_ExportGameDir, sizeof(m_ExportGameDir));
-			ImGui::SameLine();
-			if (ImGui::Button("...")) {
-				std::string picked = editor::utils::select_folder_dialog("Choose the export folder", m_ExportGameDir);
-				if (!picked.empty()) snprintf(m_ExportGameDir, sizeof(m_ExportGameDir), "%s", picked.c_str());
-			}
-
-			// Which scene the game boots into.
-			if (ImGui::BeginCombo("Main Scene", m_ExportGameScene.c_str())) {
-				std::filesystem::path scenes_dir = m_ProjectPath / "assets" / "scenes";
-				if (std::filesystem::exists(scenes_dir)) {
-					for (const auto& entry : std::filesystem::directory_iterator(scenes_dir)) {
-						if (!entry.is_regular_file() || entry.path().extension() != ".json") continue;
-						std::string fname = entry.path().filename().string();
-						if (fname == ".temp_play.json" || fname.ends_with(".anim.json")) continue;
-						std::string vfs_path = "game://scenes/" + fname;
-						if (ImGui::Selectable(fname.c_str(), vfs_path == m_ExportGameScene))
-							m_ExportGameScene = vfs_path;
-					}
+				property("Output Folder");
+				const float browse_w = ImGui::GetFrameHeight();
+				ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - browse_w - ImGui::GetStyle().ItemSpacing.x);
+				ImGui::InputText("##OutputFolder", m_ExportGameDir, sizeof(m_ExportGameDir));
+				ImGui::SameLine();
+				if (button(ICON_FA_FOLDER_OPEN "##BrowseExport", Kind::Secondary, ImVec2(browse_w, browse_w))) {
+					std::string picked = editor::utils::select_folder_dialog("Choose the export folder", m_ExportGameDir);
+					if (!picked.empty()) snprintf(m_ExportGameDir, sizeof(m_ExportGameDir), "%s", picked.c_str());
 				}
-				ImGui::EndCombo();
+				tooltip("Browse...");
+
+				// Which scene the game boots into.
+				property("Main Scene", "The scene the game opens with.");
+				if (ImGui::BeginCombo("##MainScene", m_ExportGameScene.c_str())) {
+					std::filesystem::path scenes_dir = m_ProjectPath / "assets" / "scenes";
+					if (std::filesystem::exists(scenes_dir)) {
+						for (const auto& entry : std::filesystem::directory_iterator(scenes_dir)) {
+							if (!entry.is_regular_file() || entry.path().extension() != ".json") continue;
+							std::string fname = entry.path().filename().string();
+							if (fname == ".temp_play.json" || fname.ends_with(".anim.json")) continue;
+							std::string vfs_path = "game://scenes/" + fname;
+							if (ImGui::Selectable(fname.c_str(), vfs_path == m_ExportGameScene))
+								m_ExportGameScene = vfs_path;
+						}
+					}
+					ImGui::EndCombo();
+				}
+
+				property("Window Size");
+				const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+				ImGui::SetNextItemWidth(half);
+				ImGui::InputInt("##WindowWidth", &m_ExportGameW, 0);
+				ImGui::SameLine();
+				ImGui::SetNextItemWidth(half);
+				ImGui::InputInt("##WindowHeight", &m_ExportGameH, 0);
+
+				property("VSync");
+				ImGui::Checkbox("##VSync", &m_ExportGameVsync);
+
+				property("Path-Traced", "The game renders through the real-time path tracer instead of the\n"
+					"rasterizer: meant for retro, pixelated games (the low internal resolution\n"
+					"buys the samples). Needs a GPU with compute shaders (OpenGL 4.3);\n"
+					"falls back to the (slow) CPU tracer without one.\n\n"
+					"Resolution scale, samples/frame, bounces, sky and exposure are\n"
+					"captured from the current Raytracer Settings at export time.");
+				ImGui::Checkbox("##Raytraced", &m_ExportGameRaytraced);
+				if (m_ExportGameRaytraced) {
+					ImGui::SameLine();
+					ImGui::TextColored(col::text_faint, "%d x %d internal, %d samples/frame, %d bounces",
+						std::max(1, (int)(m_ExportGameW * m_Raytracer.resolution_scale)),
+						std::max(1, (int)(m_ExportGameH * m_Raytracer.resolution_scale)),
+						m_Raytracer.play_samples_per_frame, m_Raytracer.max_bounces);
+				}
+				end_properties();
 			}
 
-			ImGui::InputInt("Window Width", &m_ExportGameW);
-			ImGui::InputInt("Window Height", &m_ExportGameH);
-			ImGui::Checkbox("VSync", &m_ExportGameVsync);
-
-			ImGui::Dummy(ImVec2(0, 6));
-			ImGui::Checkbox("Raytraced renderer", &m_ExportGameRaytraced);
-			if (ImGui::IsItemHovered())
-				ImGui::SetTooltip("The game renders through the real-time path tracer instead of the\nrasterizer — meant for retro/pixelated games (low internal resolution\nbuys the samples). Needs a GPU with compute shaders (OpenGL 4.3);\nfalls back to the (slow) CPU tracer without one.\n\nResolution scale, samples/frame, bounces, sky and exposure are\ncaptured from the current Raytracer Settings at export time.");
-			if (m_ExportGameRaytraced) {
-				ImGui::TextDisabled("internal resolution: %d x %d  (scale %.2f)",
-					std::max(1, (int)(m_ExportGameW * m_Raytracer.resolution_scale)),
-					std::max(1, (int)(m_ExportGameH * m_Raytracer.resolution_scale)),
-					m_Raytracer.resolution_scale);
-				ImGui::TextDisabled("%d samples/frame, %d bounces",
-					m_Raytracer.play_samples_per_frame, m_Raytracer.max_bounces);
-			}
-
-			ImGui::Dummy(ImVec2(0, 10));
-			if (ImGui::Button("Export", ImVec2(120, 0))) {
+			ImGui::Spacing();
+			ImGui::Separator();
+			ImGui::Spacing();
+			if (button(ICON_FA_FILE_EXPORT "  Export", Kind::Primary, button_size)) {
 				export_game();
 				m_ShowExportGameModal = false;
 				ImGui::CloseCurrentPopup();
 			}
 			ImGui::SameLine();
-			if (ImGui::Button("Cancel", ImVec2(120, 0))) { m_ShowExportGameModal = false; ImGui::CloseCurrentPopup(); }
+			if (button("Cancel", Kind::Secondary, button_size) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+				m_ShowExportGameModal = false;
+				ImGui::CloseCurrentPopup();
+			}
 			ImGui::EndPopup();
 		}
 
 		// ==========================================
 		// ABOUT MODAL + CONTROLS WINDOW (Help menu)
 		// ==========================================
-		if (m_ShowAboutModal) ImGui::OpenPopup("About Mini Engine Raylib");
-		if (ImGui::BeginPopupModal("About Mini Engine Raylib", &m_ShowAboutModal, ImGuiWindowFlags_AlwaysAutoResize)) {
-			ImGui::Text("Mini Engine Raylib %s", ME_VERSION_STRING);
-			ImGui::TextDisabled("A small scene engine built on raylib.");
-			ImGui::TextDisabled("Build a scene once: play it as a game, or render it as film.");
-			ImGui::Dummy(ImVec2(0, 6));
-			ImGui::Text("(c) 2025-2026 Vasco Alves - MIT License");
-			ImGui::TextDisabled("Built on raylib, Dear ImGui, Jolt Physics, Lua/sol3,");
-			ImGui::TextDisabled("nlohmann_json, ImGuizmo and mini-ecs.");
-			ImGui::Dummy(ImVec2(0, 8));
-			if (ImGui::Button("Close", ImVec2(120, 0))) { m_ShowAboutModal = false; ImGui::CloseCurrentPopup(); }
+		if (m_ShowAboutModal) ImGui::OpenPopup("About Mini Engine");
+		if (ImGui::BeginPopupModal("About Mini Engine", &m_ShowAboutModal, ImGuiWindowFlags_AlwaysAutoResize)) {
+			heading("Mini Engine");
+			ImGui::SameLine();
+			ImGui::AlignTextToFramePadding();
+			ImGui::TextColored(col::text_faint, "v%s", ME_VERSION_STRING);
+			dim_text("A small scene engine built on raylib.");
+			dim_text("Build a scene once: play it as a game, or render it as film.");
+			ImGui::Spacing();
+			ImGui::TextUnformatted("(c) 2025-2026 Vasco Alves - MIT License");
+			ImGui::PushFont(nullptr, kFontSizeSmall);
+			ImGui::TextColored(col::text_faint, "Built on raylib, Dear ImGui, Jolt Physics, Lua/sol3,");
+			ImGui::TextColored(col::text_faint, "nlohmann_json, ImGuizmo and mini-ecs.");
+			ImGui::TextColored(col::text_faint, "Roboto font (Apache 2.0), Font Awesome icons (SIL OFL 1.1).");
+			ImGui::PopFont();
+			ImGui::Spacing();
+			if (button("Close", Kind::Secondary, button_size) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+				m_ShowAboutModal = false;
+				ImGui::CloseCurrentPopup();
+			}
 			ImGui::EndPopup();
 		}
 
@@ -1928,11 +2115,16 @@ namespace editor {
 		// ==========================================
 		if (m_ShowUnsavedModal) ImGui::OpenPopup("Unsaved Changes");
 		if (ImGui::BeginPopupModal("Unsaved Changes", &m_ShowUnsavedModal, ImGuiWindowFlags_AlwaysAutoResize)) {
-			ImGui::Text("The current scene has unsaved changes.");
-			ImGui::TextDisabled("%s", m_CurrentScenePath.c_str());
-			ImGui::Dummy(ImVec2(0, 10));
+			std::string scene = m_CurrentScenePath.empty() ? "the scene" : m_CurrentScenePath;
+			if (auto pos = scene.find_last_of('/'); pos != std::string::npos) scene = scene.substr(pos + 1);
+			ImGui::TextColored(col::warning, ICON_FA_TRIANGLE_EXCLAMATION);
+			ImGui::SameLine();
+			ImGui::Text("Save the changes to %s?", scene.c_str());
+			dim_text("If you don't, they're lost.");
+			ImGui::Spacing();
 
-			if (ImGui::Button("Save", ImVec2(110, 0))) {
+			const ImVec2 bsize(110.0f * s, 0.0f);
+			if (button(ICON_FA_FLOPPY_DISK "  Save", Kind::Primary, bsize)) {
 				bool saved = save_scene();
 				m_ShowUnsavedModal = false;
 				ImGui::CloseCurrentPopup();
@@ -1941,13 +2133,13 @@ namespace editor {
 				if (saved) perform_pending_action();
 			}
 			ImGui::SameLine();
-			if (ImGui::Button("Don't Save", ImVec2(110, 0))) {
+			if (button("Don't Save", Kind::Secondary, bsize)) {
 				m_ShowUnsavedModal = false;
 				ImGui::CloseCurrentPopup();
 				perform_pending_action();
 			}
 			ImGui::SameLine();
-			if (ImGui::Button("Cancel", ImVec2(110, 0))) {
+			if (button("Cancel", Kind::Secondary, bsize) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
 				m_PendingAction = PendingAction::None;
 				m_ShowUnsavedModal = false;
 				ImGui::CloseCurrentPopup();
@@ -1956,58 +2148,6 @@ namespace editor {
 		}
 
 		draw_offline_render_modals();
-	}
-
-	// ====================================================================
-	// THEME
-	// ====================================================================
-
-	void EditorApp::apply_theme() {
-		ImGuiStyle& style = ImGui::GetStyle();
-		auto& colors = style.Colors;
-
-		colors[ImGuiCol_WindowBg] = ImVec4{ 0.11f, 0.11f, 0.13f, 1.0f };
-		colors[ImGuiCol_MenuBarBg] = ImVec4{ 0.16f, 0.16f, 0.21f, 1.0f };
-		colors[ImGuiCol_Border] = ImVec4{ 0.44f, 0.37f, 0.61f, 0.29f };
-		colors[ImGuiCol_BorderShadow] = ImVec4{ 0.0f, 0.0f, 0.0f, 0.24f };
-		colors[ImGuiCol_Text] = ImVec4{ 1.0f, 1.0f, 1.0f, 1.0f };
-		colors[ImGuiCol_TextDisabled] = ImVec4{ 0.5f, 0.5f, 0.5f, 1.0f };
-		colors[ImGuiCol_Header] = ImVec4{ 0.16f, 0.16f, 0.21f, 1.0f };
-		colors[ImGuiCol_HeaderHovered] = ImVec4{ 0.24f, 0.24f, 0.32f, 1.0f };
-		colors[ImGuiCol_HeaderActive] = ImVec4{ 0.20f, 0.20f, 0.27f, 1.0f };
-		colors[ImGuiCol_Button] = ImVec4{ 0.16f, 0.16f, 0.21f, 1.0f };
-		colors[ImGuiCol_ButtonHovered] = ImVec4{ 0.24f, 0.24f, 0.32f, 1.0f };
-		colors[ImGuiCol_ButtonActive] = ImVec4{ 0.20f, 0.20f, 0.27f, 1.0f };
-		colors[ImGuiCol_CheckMark] = ImVec4{ 0.74f, 0.58f, 0.98f, 1.0f };
-		colors[ImGuiCol_SliderGrab] = ImVec4{ 0.44f, 0.37f, 0.61f, 0.54f };
-		colors[ImGuiCol_SliderGrabActive] = ImVec4{ 0.74f, 0.58f, 0.98f, 0.54f };
-		colors[ImGuiCol_Tab] = ImVec4{ 0.16f, 0.16f, 0.21f, 1.0f };
-		colors[ImGuiCol_TabHovered] = ImVec4{ 0.24f, 0.24f, 0.32f, 1.0f };
-		colors[ImGuiCol_TabActive] = ImVec4{ 0.20f, 0.20f, 0.27f, 1.0f };
-		colors[ImGuiCol_TitleBg] = ImVec4{ 0.16f, 0.16f, 0.21f, 1.0f };
-		colors[ImGuiCol_TitleBgActive] = ImVec4{ 0.16f, 0.16f, 0.21f, 1.0f };
-
-		style.WindowPadding = ImVec2(8.0f, 8.0f);
-		style.FramePadding = ImVec2(5.0f, 3.0f);
-		style.CellPadding = ImVec2(6.0f, 6.0f);
-		style.ItemSpacing = ImVec2(6.0f, 6.0f);
-		style.ItemInnerSpacing = ImVec2(6.0f, 6.0f);
-		style.TouchExtraPadding = ImVec2(0.0f, 0.0f);
-		style.IndentSpacing = 25;
-		style.ScrollbarSize = 15;
-		style.GrabMinSize = 10;
-		style.WindowBorderSize = 1;
-		style.ChildBorderSize = 1;
-		style.PopupBorderSize = 1;
-		style.FrameBorderSize = 1;
-		style.TabBorderSize = 1;
-		style.WindowRounding = 4;
-		style.ChildRounding = 4;
-		style.FrameRounding = 3;
-		style.PopupRounding = 4;
-		style.ScrollbarRounding = 9;
-		style.GrabRounding = 3;
-		style.TabRounding = 4;
 	}
 
 } // namespace editor

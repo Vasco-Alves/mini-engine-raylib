@@ -1,4 +1,5 @@
 #include "editor/panels/animation_panel.hpp"
+#include "editor/ui/ui.hpp"
 
 #include <mini-engine-raylib/core/engine.hpp>
 
@@ -201,7 +202,7 @@ namespace editor {
 		// ==================================================================
 		bool can_play = anim.is_renderable();
 		if (!can_play) ImGui::BeginDisabled();
-		if (ImGui::Button(m_Previewing ? "Stop" : "Play", ImVec2(60, 0))) {
+		if (ui::button(m_Previewing ? ICON_FA_STOP "  Stop" : ICON_FA_PLAY "  Play", ui::Kind::Secondary, ImVec2(84, 0))) {
 			m_Previewing = !m_Previewing;
 			if (m_Previewing && m_Time >= anim.duration()) m_Time = 0.0f;
 		}
@@ -210,27 +211,27 @@ namespace editor {
 			ImGui::SetTooltip("Plays inside the path tracer: 1 noisy sample per frame.\nStop on a frame to let it accumulate and clean up.");
 
 		ImGui::SameLine();
-		ImGui::Checkbox("Loop", &m_Loop);
+		if (ui::icon_button(ICON_FA_REPEAT, m_Loop)) m_Loop = !m_Loop;
+		ui::tooltip(m_Loop ? "Loop: on" : "Loop: off");
 
 		ImGui::SameLine();
+		ImGui::AlignTextToFramePadding();
 		ImGui::Text("%.2fs / %.2fs", m_Time, anim.duration());
 
 		ImGui::SameLine();
-		if (ImGui::SmallButton("Fit")) m_Zoom = 1.0f;
+		if (ui::button("Fit", ui::Kind::Ghost)) m_Zoom = 1.0f;
 		if (ImGui::IsItemHovered()) ImGui::SetTooltip("Reset timeline zoom (Ctrl+scroll over the timeline zooms)");
 
 		// Render button, right-aligned.
 		bool can_render = anim.is_renderable() && in_render_mode;
-		float render_w = 170.0f;
+		float render_w = 190.0f;
 		ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 10.0f,
 			ImGui::GetWindowContentRegionMax().x - render_w));
 		if (!can_render) ImGui::BeginDisabled();
-		ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.5f, 0.2f, 0.8f, 1.0f));
-		if (ImGui::Button("Render Animation...", ImVec2(render_w, 0))) {
+		if (ui::button(ICON_FA_FILM "  Render Animation...", ui::Kind::Primary, ImVec2(render_w, 0))) {
 			m_Previewing = false;
 			request_render();
 		}
-		ImGui::PopStyleColor();
 		if (!can_render) ImGui::EndDisabled();
 
 		// ==================================================================
@@ -508,6 +509,9 @@ namespace editor {
 				ImGui::SetTooltip("%s", text);
 			};
 
+		// The row buttons are compact: the label column reserves fixed room for them.
+		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(5.0f, 1.0f));
+
 		// Camera row.
 		label_row(0, "Camera", anim.keys.empty(), 26.0f);
 		ImGui::SetCursorScreenPos({ view_left + kLabelW - 26.0f, origin.y + kRulerH + 1.0f });
@@ -543,10 +547,10 @@ namespace editor {
 			}
 			display += " · " + tr.component;
 
-			label_row(2 + ti, display.c_str(), !alive, 46.0f); // room for + and x
+			label_row(2 + ti, display.c_str(), !alive, 52.0f); // room for + and x
 
 			ImGui::PushID(100 + ti);
-			ImGui::SetCursorScreenPos({ view_left + kLabelW - 46.0f, origin.y + kRulerH + (2 + ti) * kRowH + 1.0f });
+			ImGui::SetCursorScreenPos({ view_left + kLabelW - 52.0f, origin.y + kRulerH + (2 + ti) * kRowH + 1.0f });
 			if (!alive) ImGui::BeginDisabled();
 			if (ImGui::SmallButton("+")) {
 				undoable([&] { capture_entity_key(tr, m_Time, reg); });
@@ -554,11 +558,13 @@ namespace editor {
 			if (ImGui::IsItemHovered()) ImGui::SetTooltip("Capture this component's current state at the playhead");
 			if (!alive) ImGui::EndDisabled();
 			ImGui::SameLine(0.0f, 2.0f);
-			ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.9f, 0.3f, 0.3f, 1.0f));
-			if (ImGui::SmallButton("x")) delete_track = ti;
+			ImGui::PushStyleColor(ImGuiCol_Text, ui::col::danger);
+			if (ImGui::SmallButton(ICON_FA_XMARK)) delete_track = ti;
 			ImGui::PopStyleColor();
+			ui::tooltip("Delete this track");
 			ImGui::PopID();
 		}
+		ImGui::PopStyleVar();
 
 		// --- Key context menu ---
 		if (ImGui::BeginPopup("##key_ctx")) {
@@ -578,8 +584,8 @@ namespace editor {
 				if (ImGui::MenuItem("Linear", nullptr, *easing == 0)) undoable([&] { *sel_easing_ptr() = 0; });
 				if (ImGui::MenuItem("Smooth", nullptr, *easing == 1)) undoable([&] { *sel_easing_ptr() = 1; });
 				ImGui::Separator();
-				ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.9f, 0.3f, 0.3f, 1.0f));
-				if (ImGui::MenuItem("Delete Key")) {
+				ImGui::PushStyleColor(ImGuiCol_Text, ui::col::danger);
+				if (ImGui::MenuItem(ICON_FA_TRASH_CAN "  Delete Key")) {
 					undoable([&] {
 						if (m_SelTrack == kSelCamera) anim.keys.erase(anim.keys.begin() + m_SelKey);
 						else if (m_SelTrack == kSelEnv) anim.env_keys.erase(anim.env_keys.begin() + m_SelKey);
@@ -651,8 +657,7 @@ namespace editor {
 			}
 
 			ImGui::SameLine();
-			ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.65f, 0.2f, 0.2f, 1.0f));
-			if (ImGui::Button("Delete")) {
+			if (ui::button(ICON_FA_TRASH_CAN "  Delete", ui::Kind::Danger)) {
 				undoable([&] {
 					if (m_SelTrack == kSelCamera) anim.keys.erase(anim.keys.begin() + m_SelKey);
 					else if (m_SelTrack == kSelEnv) anim.env_keys.erase(anim.env_keys.begin() + m_SelKey);
@@ -660,7 +665,6 @@ namespace editor {
 					});
 				m_SelTrack = kSelNone; m_SelKey = -1;
 			}
-			ImGui::PopStyleColor();
 
 			// --- Direct value editing for camera / environment keys ---
 			if (m_SelTrack == kSelCamera && m_SelKey >= 0 && m_SelKey < (int)anim.keys.size()) {

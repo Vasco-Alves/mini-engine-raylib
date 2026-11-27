@@ -1,4 +1,5 @@
 #include "editor/panels/viewport_panel.hpp"
+#include "editor/ui/ui.hpp"
 #include <imgui.h>
 #include <rlImGui.h>
 #include <ImGuizmo.h>
@@ -56,7 +57,7 @@ namespace editor {
 
 		// Mode identity: frame the viewport in the mode's color so the editor state reads at a glance (green = playing, purple = rendering).
 		if (is_render_mode || is_play_mode) {
-			ImU32 frame_col = is_render_mode ? IM_COL32(150, 80, 220, 255) : IM_COL32(70, 190, 95, 255);
+			ImU32 frame_col = ImGui::GetColorU32(is_render_mode ? ui::col::accent : ui::col::success);
 			ImGui::GetWindowDrawList()->AddRect(
 				ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), frame_col, 0.0f, 0, 3.0f);
 		}

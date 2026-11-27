@@ -48,13 +48,19 @@ namespace editor {
 		void poll_shortcuts();
 		void draw_menu_bar();
 		void draw_toolbar();
+		void draw_status_bar();
+		void draw_raytracer_settings();
 		void draw_modals();
 		// PNG-export + animation-render dialogs and their progress/render loops
 		// (defined in editor_offline_render.cpp).
 		void draw_offline_render_modals();
 		void draw_overlays();
-		void apply_theme();
 		void update_window_title();
+
+		// Edit -> Render: starts the path tracer at the viewport's size.
+		void enter_render_mode();
+		// Render -> Edit: frees the path tracer and restores the Edit layout.
+		void exit_render_mode();
 
 		// Caps the frame rate to the monitor refresh in Edit/Play (no point
 		// rendering the UI faster), uncaps it in Render (every frame = a sample).

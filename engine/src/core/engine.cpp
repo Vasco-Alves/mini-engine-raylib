@@ -91,8 +91,10 @@ namespace me {
 		int last_height = s_State.config.height;
 
 		while (s_State.running && !WindowShouldClose()) {
-			std::string title = s_State.config.title + " | FPS: " + std::to_string(GetFPS());
-			SetWindowTitle(title.c_str());
+			if (s_State.config.fps_in_title) {
+				std::string title = s_State.config.title + " | FPS: " + std::to_string(GetFPS());
+				SetWindowTitle(title.c_str());
+			}
 
 			if (IsWindowResized()) {
 				int current_width = GetScreenWidth();

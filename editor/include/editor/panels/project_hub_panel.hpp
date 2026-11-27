@@ -25,12 +25,17 @@ namespace editor {
 		std::function<void(const std::string&)> on_recent_remove;
 
 	private:
+		void draw_new_project();
+		void draw_recent_projects();
+
+	private:
 		char m_ProjectName[128] = "MyGame";
 		char m_ProjectLocation[512] = "";
 		std::vector<std::string> m_RecentProjects;
 		std::string m_Error; // shown under the buttons; empty = no error
 
 		Texture2D m_Background{};
+		Texture2D m_Logo{};
 		bool m_TriedLoadBackground = false;
 	};
 

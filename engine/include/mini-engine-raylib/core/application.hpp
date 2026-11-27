@@ -10,6 +10,9 @@ namespace me {
 		int height = 720;
 		bool vsync = false;
 		int target_fps = 0;
+		// Appends " | FPS: N" to the window title every frame. Applications that
+		// manage their own title (the editor shows the open scene) turn it off.
+		bool fps_in_title = true;
 	};
 
 	class Application {

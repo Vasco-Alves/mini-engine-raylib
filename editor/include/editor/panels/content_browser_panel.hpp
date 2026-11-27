@@ -17,13 +17,24 @@ namespace editor {
 		void on_imgui_render();
 
 	private:
+		// Back button, clickable path ("assets > models") and the New menu.
+		void draw_header();
+		// Double-click action for a file or folder (open, add to scene, preview).
+		void open_item(const std::filesystem::path& path, bool is_dir);
+		void draw_new_menu_items();
+		void draw_modals();
+
+	private:
 		std::filesystem::path m_ProjectPath = "";
 		std::filesystem::path m_CurrentDirectory = "";
+		std::filesystem::path m_Selected;      // highlighted tile (single click)
 
 		// --- Modal State Tracking ---
 		bool m_ShowNewFolderModal = false;
 		bool m_ShowNewScriptModal = false;
 		char m_NewItemName[256] = "";
+		// Deleting asks first: it removes the files from disk.
+		std::filesystem::path m_PendingDelete;
 	};
 
 } // namespace editor

@@ -11,6 +11,7 @@ set(EDITOR_SOURCES
     "src/panels/project_hub_panel.cpp"
     "src/panels/scene_hierarchy_panel.cpp"
     "src/panels/viewport_panel.cpp"
+    "src/ui/ui.cpp"
     "src/utils/file_dialogs.cpp"
     "${CMAKE_SOURCE_DIR}/vendor/imguizmo/ImGuizmo.cpp"
 )

@@ -25,6 +25,12 @@ namespace editor {
 	private:
 		static std::vector<LogMessage> s_Messages;
 		bool m_AutoScroll = true;
+
+		// Level filters (toolbar toggles) and a text filter.
+		bool m_ShowInfo = true;
+		bool m_ShowWarnings = true;
+		bool m_ShowErrors = true;
+		char m_Filter[128] = {};
 	};
 
 } // namespace editor

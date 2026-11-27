@@ -5,12 +5,28 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Changed
+- **Editor look and feel**: a full theme instead of ImGui's defaults half-overridden — a neutral grey ramp with one violet accent, success/danger/warning colors for state changes, and no leftover default-blue fields, tabs or docking previews. Text uses Roboto instead of the 13 px bitmap font, with Font Awesome icons merged in (the icon font already shipped with rlImGui but was unused). Buttons come in kinds, so the action a screen is about stands out: *Create Project*, *Render*, *Export Image* and *Add Component* are primary; *Play* is green and *Stop* red.
+- **Toolbar**: a fixed bar under the menu instead of a docked window, which also removes the empty tab strip it left above the panels. Icon buttons with tooltips and shortcuts for the transform tools; *Play* and *Render* centered, with Play's renderer (rasterizer or path tracer) in a dropdown instead of a bare "RT" checkbox; in Render mode the bar shows the sample progress and an *Export Image* button; a badge on the right names the mode.
+- **Inspector**: labels in a left column and values in the right one, color-tabbed X/Y/Z fields, neutral section headers with an icon and a trash button instead of the red X, the entity's type icon next to its name, and model and sound slots that show the assigned file (a model used to read "Drag .obj / .glb Here" even when one was loaded). *Add Component* lists every component with icons, under Rendering, Physics and Audio, greying out the ones already present.
+- **Project Hub**: a single card with the logo, version and tagline, a primary *Create Project* with an "or" before *Open Project...*, and recent projects as rows with a *Missing* badge for folders that are gone; any entry can be removed from the list (the x on hover, or right-click).
+- **Raytracer Settings** grouped into collapsible sections (Sampling, Features, Environment, Camera & Lens) with tooltips on every setting, and the export dialogs laid out the same way, with resolution presets (HD, Full HD, QHD, 4K).
+- **Content Browser**: icons per asset type instead of `[DIR]`/`[SCN]` tags, folders listed first and alphabetically, a clickable path, and folders open on double-click like everything else (one click selects).
+- **Window title**: "scene * - project - Mini Engine". The engine rewrote it every frame with an FPS counter, hiding the editor's scene name and unsaved marker; `AppConfig::fps_in_title` turns that off (the game runtime keeps it).
+- **UI scale** now uses ImGui 1.92's `style.FontScaleMain`; `io.FontGlobalScale` is obsolete there.
 - **Real-time viewport 7-14x faster with many primitives**: cubes, spheres and planes are drawn from unit meshes uploaded to the GPU once, instead of raylib's immediate-mode `DrawCube`/`DrawSphere`, which regenerated every vertex (a 16x16 sphere is over 8000 sin/cos calls), transformed it on the CPU, and did so in both the shadow and the main pass, flushing the batch before each object. At 1280x720 the 500-sphere stress scene drops from 28.2 to 2.5 ms per frame and the 1000-sphere one from 67 to 4.9; the cost per object falls from about 68 to 5 us. Images are unchanged apart from tessellation: the sphere mesh is 32x32, since at 16x16 its silhouette shows facets, and the extra vertices cost nothing measurable.
 
 ### Fixed
+- **Ctrl+P in Render mode** ran Play's stop, which reloads a Play snapshot that doesn't exist there and left the path tracer running. It now leaves Render mode, like *Stop Render*.
+- **Undo for Freeze Rotation**: the X/Y/Z checkboxes were tracked as one widget, so toggling X or Y recorded no undo step. Each one now records its own.
+- **Double-clicking an animation sidecar** (`*.anim.json`) in the Content Browser tried to open it as a scene.
 - **Wireframe primitives took their color from draw order**: lines carry no normals, so through the lighting shader they used whatever normal the previous immediate-mode draw had left behind, and could turn grey depending on what was drawn before them. They are now drawn unlit, in their flat color.
 
 ### Added
+- **Status bar**: open scene and unsaved marker, the selection, entity count and frame time (path tracer resolution and backend in Render mode).
+- **Scene Hierarchy search and a + button** for creating entities, which was only reachable by right-clicking empty space; each row shows an icon for what the entity is (camera, light, model, primitive, sound, script).
+- **Console filters**: info/warning/error toggles with counts, a text filter, and icons per level. Engine messages are no longer all green.
+- **Confirmation before deleting files** from the Content Browser: it removes them from disk.
+- **`me::assets::model_uri`**: the path a model was loaded from, for display.
 - **`render_bench --frames N`**: with `--rasterizer`, times N frames after a short warm-up and reports ms per frame and fps, with a readback so the GPU work is included. A single frame measured mostly driver setup.
 
 ## [1.1.1] - 2026-09-30
