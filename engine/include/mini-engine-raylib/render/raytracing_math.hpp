@@ -26,6 +26,7 @@ namespace me::raytracing {
 		float   ior;
 		float   tint_strength; // Beer–Lambert density multiplier (0 = always clear)
 		bool    front_face; // Are we entering the glass, or exiting it?
+		uint32_t entity = 0; // the entity that was hit (editor picking); 0 = none
 	};
 
 	// A raw 3D Triangle

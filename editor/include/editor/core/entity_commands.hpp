@@ -16,6 +16,7 @@
 #include <mini-engine-raylib/ecs/component_registry.hpp>
 #include <mini-engine-raylib/ecs/components.hpp>
 
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -285,8 +286,9 @@ namespace editor {
 	};
 
 	// =========================================================================
-	// CREATE ENTITY (empty, with Tag + Transform, optionally parented, and
-	// optionally carrying a 3D primitive so "Create Cube" is one undo step)
+	// CREATE ENTITY: Tag + Transform, optionally parented and placed, carrying
+	// a 3D primitive and/or any other components, so "Create Cube", "Create
+	// Point Light" or dropping a model into the viewport is one undo step.
 	// =========================================================================
 	class CreateEntityCommand : public ICommand {
 	public:
@@ -295,12 +297,26 @@ namespace editor {
 			std::optional<me::components::Shape3DComponent::Type> primitive = std::nullopt)
 			: m_Reg(&reg), m_Name(std::move(name)), m_Parent(parent), m_Primitive(primitive) {}
 
+		// Placement (relative to the parent, if any). Set before the command runs.
+		CreateEntityCommand& at(Vector3 position, Vector3 rotation_deg = { 0.0f, 0.0f, 0.0f }) {
+			m_Position = position;
+			m_Rotation = rotation_deg;
+			return *this;
+		}
+
+		// More components, added on every Execute so Redo rebuilds the same entity
+		// (asset-backed components reload their asset each time).
+		CreateEntityCommand& with(std::function<void(me::Entity)> setup) {
+			m_Setup = std::move(setup);
+			return *this;
+		}
+
 		void Execute() override {
 			auto e = m_Reg->create_entity();
 			m_Created = e.get_id();
 			e.add_component(me::components::TagComponent{ m_Name });
 
-			me::components::TransformComponent tc{ {0,0,0}, {0,0,0}, {1,1,1} };
+			me::components::TransformComponent tc{ m_Position, m_Rotation, {1,1,1} };
 			if (m_Parent != me::entity::null && m_Reg->is_alive(m_Parent)) {
 				if (auto* p = m_Reg->try_get_component<me::components::TransformComponent>(m_Parent)) {
 					tc.parent = m_Parent;
@@ -310,6 +326,7 @@ namespace editor {
 			e.add_component(tc);
 			if (m_Primitive)
 				e.add_component(me::components::Shape3DComponent{ *m_Primitive, me::Color::white });
+			if (m_Setup) m_Setup(e);
 		}
 
 		void Undo() override {
@@ -332,6 +349,9 @@ namespace editor {
 		std::string m_Name;
 		me::entity::entity_id m_Parent;
 		std::optional<me::components::Shape3DComponent::Type> m_Primitive;
+		Vector3 m_Position = { 0.0f, 0.0f, 0.0f };
+		Vector3 m_Rotation = { 0.0f, 0.0f, 0.0f };
+		std::function<void(me::Entity)> m_Setup;
 		me::entity::entity_id m_Created = me::entity::null;
 	};
 

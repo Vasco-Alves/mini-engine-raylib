@@ -1,5 +1,6 @@
 #include "editor/panels/scene_hierarchy_panel.hpp"
 #include "editor/core/entity_commands.hpp"
+#include "editor/core/spawn.hpp"
 #include "editor/ui/entity_icon.hpp"
 #include "editor/ui/ui.hpp"
 
@@ -134,21 +135,62 @@ namespace editor {
 	}
 
 	void SceneHierarchyPanel::draw_create_menu(editor::CommandHistory& command_history, me::entity::entity_id parent) {
-		auto create = [&](const char* name, std::optional<me::components::Shape3DComponent::Type> primitive) {
+		using namespace me::components;
+
+		// New root entities appear where the view meets the ground; under a
+		// parent they stay at the parent's origin (positions are local there).
+		const Vector3 ground = view_spawn_point(m_ViewEye, m_ViewTarget);
+		auto create = [&](const char* name, std::optional<Shape3DComponent::Type> primitive, Vector3 position,
+			std::function<void(me::Entity)> setup = nullptr, Vector3 rotation = { 0.0f, 0.0f, 0.0f }) {
 			auto cmd = std::make_unique<editor::CreateEntityCommand>(*m_Context, name, parent, primitive);
+			if (parent == me::entity::null) cmd->at(position, rotation);
+			if (setup) cmd->with(std::move(setup));
 			auto* raw = cmd.get();
 			command_history.AddCommand(std::move(cmd));
 			m_SelectionContext = raw->created_id(); // auto-select the new entity
 		};
 
-		if (ImGui::MenuItem(ICON_FA_CIRCLE_DOT "  Empty Entity")) create("New Entity", std::nullopt);
+		if (ImGui::MenuItem(ICON_FA_CIRCLE_DOT "  Empty Entity")) create("New Entity", std::nullopt, ground);
 
 		// Common primitives one click away, instead of empty entity + Add
-		// Component + picking the shape type.
+		// Component + picking the shape type. Cubes and spheres (2 units across)
+		// rest on the ground; a plane sits just above it to avoid z-fighting.
 		ImGui::SeparatorText("3D Primitives");
-		if (ImGui::MenuItem(ICON_FA_CUBE "  Cube"))    create("Cube", me::components::Shape3DComponent::Cube);
-		if (ImGui::MenuItem(ICON_FA_GLOBE "  Sphere")) create("Sphere", me::components::Shape3DComponent::Sphere);
-		if (ImGui::MenuItem(ICON_FA_SQUARE "  Plane")) create("Plane", me::components::Shape3DComponent::Plane);
+		const Vector3 resting = Vector3Add(ground, { 0.0f, 1.0f, 0.0f });
+		if (ImGui::MenuItem(ICON_FA_CUBE "  Cube"))    create("Cube", Shape3DComponent::Cube, resting);
+		if (ImGui::MenuItem(ICON_FA_GLOBE "  Sphere")) create("Sphere", Shape3DComponent::Sphere, resting);
+		if (ImGui::MenuItem(ICON_FA_SQUARE "  Plane")) create("Plane", Shape3DComponent::Plane, Vector3Add(ground, { 0.0f, 0.01f, 0.0f }));
+
+		ImGui::SeparatorText("Lights & Camera");
+		if (ImGui::MenuItem(ICON_FA_LIGHTBULB "  Point Light")) {
+			// Intensity 10 from 3 units up lights the ground about as brightly as
+			// the default sun (10 / 3^2 = 1.1).
+			create("Point Light", std::nullopt, Vector3Add(ground, { 0.0f, 3.0f, 0.0f }),
+				[](me::Entity e) { e.add_component(LightComponent{ me::Color::white, 10.0f, 0.1f }); });
+		}
+		if (ImGui::MenuItem(ICON_FA_SUN "  Directional Light")) {
+			// Same sun as a new scene's: pitched down, lighting the default view
+			// from the front-left. Its position doesn't matter, only its rotation.
+			create("Directional Light", std::nullopt, { 0.0f, 20.0f, 0.0f },
+				[](me::Entity e) { e.add_component(DirectionalLightComponent{ me::Color::white, 1.0f }); },
+				{ 35.0f, 135.0f, 0.0f });
+		}
+		if (ImGui::MenuItem(ICON_FA_VIDEO "  Camera")) {
+			// Takes the current editor view, so Play shows what you see now. It is
+			// the active (Play) camera only if the scene has none yet.
+			bool has_active = false;
+			for (auto [e, c] : m_Context->view<CameraComponent>()) {
+				(void)e;
+				if (c.active) { has_active = true; break; }
+			}
+			const Vector3 target = m_ViewTarget;
+			create("Camera", std::nullopt, m_ViewEye, [target, has_active](me::Entity e) {
+				CameraComponent cam;
+				cam.target = target;
+				cam.active = !has_active;
+				e.add_component(cam);
+			});
+		}
 	}
 
 	void SceneHierarchyPanel::draw_filtered(editor::CommandHistory& command_history) {

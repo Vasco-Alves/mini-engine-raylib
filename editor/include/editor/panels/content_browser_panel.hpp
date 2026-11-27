@@ -16,6 +16,10 @@ namespace editor {
 
 		void on_imgui_render();
 
+		// Double-clicking a model asks the editor to add it to the scene (an
+		// undoable create, placed where the view meets the ground).
+		std::function<void(const std::string& vfs_path)> on_spawn_model;
+
 	private:
 		// Back button, clickable path ("assets > models") and the New menu.
 		void draw_header();

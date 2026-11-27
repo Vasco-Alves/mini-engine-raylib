@@ -679,6 +679,7 @@ namespace me::raytracing {
 
 			// --- Setup Payload ---
 			HitPayload p{};
+			p.entity = prim.entity;
 			p.hit_distance = t_hit;
 			p.hit_point = Vector3Add(origin, Vector3Scale(dir, t_hit));
 

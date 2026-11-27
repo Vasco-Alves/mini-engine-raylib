@@ -1,4 +1,5 @@
 #include "editor/core/editor_app.hpp"
+#include "editor/ui/toast.hpp"
 #include "editor/ui/ui.hpp"
 
 #include <imgui.h>
@@ -376,7 +377,8 @@ namespace editor {
 			}
 
 			if (m_Raytracer.get_sample_count() >= m_Raytracer.export_samples) {
-				m_Raytracer.export_to_png(m_ExportPath);
+				if (m_Raytracer.export_to_png(m_ExportPath))
+					ui::toast(ui::ToastKind::Success, "Render saved: " + std::filesystem::path(m_ExportPath).filename().string());
 				finish_export();
 				ImGui::CloseCurrentPopup();
 			}
@@ -438,13 +440,19 @@ namespace editor {
 			if (m_Raytracer.get_sample_count() >= m_Raytracer.export_samples) {
 				char frame_name[64];
 				snprintf(frame_name, sizeof(frame_name), "frame_%04d.png", m_AnimRenderFrame + 1);
-				m_Raytracer.export_to_png((std::filesystem::path(m_AnimOutDir) / frame_name).string());
-
-				m_AnimRenderFrame++;
-				if (m_AnimRenderFrame >= m_AnimTotalFrames) {
+				if (!m_Raytracer.export_to_png((std::filesystem::path(m_AnimOutDir) / frame_name).string())) {
+					// Frames can't be written (folder gone, disk full): stop rather
+					// than render the rest for nothing.
+					me::logger::error("Animation render stopped: frame " + std::to_string(m_AnimRenderFrame + 1)
+						+ " could not be saved.");
+					finish_anim();
+					ImGui::CloseCurrentPopup();
+				} else if (++m_AnimRenderFrame >= m_AnimTotalFrames) {
 					me::logger::info("Animation rendered to: " + m_AnimOutDir);
 					me::logger::info("Join it with: ffmpeg -framerate " + std::to_string(m_AnimFps)
 						+ " -i frame_%04d.png -c:v libx264 -pix_fmt yuv420p out.mp4");
+					ui::toast(ui::ToastKind::Success, "Animation rendered: " + std::to_string(m_AnimTotalFrames)
+						+ " frames in " + m_AnimOutDir);
 					finish_anim();
 					ImGui::CloseCurrentPopup();
 				} else {

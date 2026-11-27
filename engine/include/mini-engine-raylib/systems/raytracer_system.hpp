@@ -42,7 +42,8 @@ namespace me::systems {
 		void resize(int width, int height);
 
 		Texture2D* get_texture() { return &m_OutputTexture; }
-		void       export_to_png(const std::string& filepath);
+		// Returns false (and logs an error) when the file can't be written.
+		bool       export_to_png(const std::string& filepath);
 
 		// Sets focus_distance from the nearest scene hit along a ray (click-to-focus).
 		// Returns true if something was hit. Requires the BVH (built in render mode).

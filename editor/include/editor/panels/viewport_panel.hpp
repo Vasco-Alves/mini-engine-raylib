@@ -1,6 +1,7 @@
 #pragma once
 
 #include <raylib.h>
+#include <string>
 #include <mini-ecs/registry.hpp>
 #include <mini-ecs/entity.hpp>
 #include <mini-engine-raylib/ecs/components.hpp>
@@ -34,6 +35,15 @@ namespace editor {
 		bool is_hovered() const { return m_IsHovered; }
 
 		Vector2 get_bounds() const { return m_Bounds; }
+
+	private:
+		// The ray under the mouse, from the editor camera through the viewport
+		// whose top-left corner is `viewport_pos` (screen space).
+		Ray mouse_ray(Vector2 viewport_pos, const me::components::TransformComponent& cam_transform,
+			const me::components::CameraComponent& camera) const;
+		// A Content Browser item dropped on the viewport (Edit mode): models are
+		// placed where the mouse points, scripts attach to the object under it.
+		void handle_asset_drop(const std::string& vfs_path, const Ray& ray, editor::CommandHistory& command_history);
 
 	private:
 		RenderTexture2D m_Texture;

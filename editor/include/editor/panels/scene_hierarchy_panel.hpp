@@ -1,4 +1,5 @@
 #pragma once
+#include <raylib.h>
 #include <mini-ecs/entity.hpp>
 #include <mini-ecs/registry.hpp>
 
@@ -26,6 +27,10 @@ namespace editor {
 		// Starts inline-renaming `entity` (F2 / double-click / context menu).
 		void begin_rename(me::entity::entity_id entity);
 
+		// The editor camera's position and look-at point: new entities appear
+		// where the view meets the ground, and a new camera takes this view.
+		void set_view(Vector3 eye, Vector3 target) { m_ViewEye = eye; m_ViewTarget = target; }
+
 	private:
 		// One row (and, unless `flat`, its children). Flat rows are leaves: the
 		// search results list matches without their subtrees.
@@ -43,6 +48,10 @@ namespace editor {
 
 		// --- Search ---
 		char m_Filter[128] = {};
+
+		// --- Editor view (set_view) ---
+		Vector3 m_ViewEye = { 7.07f, 5.0f, 7.07f };
+		Vector3 m_ViewTarget = { 0.0f, 0.0f, 0.0f };
 
 		// --- Inline rename state ---
 		me::entity::entity_id m_RenamingEntity = me::entity::null;

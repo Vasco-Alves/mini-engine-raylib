@@ -25,6 +25,7 @@ namespace editor {
 			const char* icon;
 			ImVec4 color;
 			const char* type;
+			const char* hint; // what you can do with it (tooltip)
 		};
 
 		std::string to_lower(std::string s) {
@@ -40,17 +41,21 @@ namespace editor {
 		// glance instead of "[DIR]" / "[SCN]" text tags.
 		FileKind classify(const std::filesystem::path& path, bool is_dir) {
 			namespace col = ui::col;
-			if (is_dir) return { ICON_FA_FOLDER, ImVec4(0.93f, 0.74f, 0.33f, 1.0f), "Folder" };
+			if (is_dir) return { ICON_FA_FOLDER, ImVec4(0.93f, 0.74f, 0.33f, 1.0f), "Folder", "Double-click to open" };
 			const std::string name = to_lower(path.filename().string());
 			const std::string ext = to_lower(path.extension().string());
-			if (ends_with(name, ".anim.json")) return { ICON_FA_FILM, col::info, "Animation tracks" };
-			if (ext == ".json") return { ICON_FA_MOUNTAIN_SUN, col::accent_text, "Scene" };
-			if (ext == ".lua") return { ICON_FA_FILE_CODE, col::success, "Lua script" };
-			if (ext == ".glb" || ext == ".gltf" || ext == ".obj") return { ICON_FA_CUBES, ImVec4(0.96f, 0.58f, 0.36f, 1.0f), "3D model" };
+			if (ends_with(name, ".anim.json")) return { ICON_FA_FILM, col::info, "Animation tracks", "Loaded with its scene" };
+			if (ext == ".json") return { ICON_FA_MOUNTAIN_SUN, col::accent_text, "Scene", "Double-click to open" };
+			if (ext == ".lua") return { ICON_FA_FILE_CODE, col::success, "Lua script", "Drag onto an object in the viewport or the Inspector" };
+			const ImVec4 model_col(0.96f, 0.58f, 0.36f, 1.0f);
+			if (ext == ".glb" || ext == ".obj")
+				return { ICON_FA_CUBES, model_col, "3D model", "Drag into the viewport, or double-click, to add it" };
+			if (ext == ".gltf") return { ICON_FA_CUBES, model_col, "3D model", "The editor takes .glb and .obj: export it as .glb" };
 			if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".tga" || ext == ".hdr")
-				return { ICON_FA_FILE_IMAGE, ImVec4(0.92f, 0.47f, 0.72f, 1.0f), "Image" };
-			if (ext == ".wav" || ext == ".ogg" || ext == ".mp3") return { ICON_FA_FILE_AUDIO, ImVec4(0.36f, 0.78f, 0.76f, 1.0f), "Sound" };
-			return { ICON_FA_FILE, col::text_dim, "File" };
+				return { ICON_FA_FILE_IMAGE, ImVec4(0.92f, 0.47f, 0.72f, 1.0f), "Image", "" };
+			if (ext == ".wav" || ext == ".ogg" || ext == ".mp3")
+				return { ICON_FA_FILE_AUDIO, ImVec4(0.36f, 0.78f, 0.76f, 1.0f), "Sound", "Double-click to preview; drag onto an Audio Source" };
+			return { ICON_FA_FILE, col::text_dim, "File", "" };
 		}
 
 		struct Entry {
@@ -160,8 +165,8 @@ namespace editor {
 
 			if (hovered && !ImGui::IsMouseDragging(ImGuiMouseButton_Left) && ImGui::BeginItemTooltip()) {
 				ImGui::TextUnformatted(entry.name.c_str());
-				ImGui::TextColored(ui::col::text_faint, "%s%s", kind.type,
-					entry.is_dir ? "  -  double-click to open" : "");
+				ImGui::TextColored(ui::col::text_dim, "%s", kind.type);
+				if (*kind.hint) ImGui::TextColored(ui::col::text_faint, "%s", kind.hint);
 				ImGui::EndTooltip();
 			}
 
@@ -288,11 +293,7 @@ namespace editor {
 			me::get_event_bus().publish<me::events::SceneOpenRequestEvent>(relative_vfs);
 
 		} else if (ext == ".glb" || ext == ".obj") {
-			auto& reg = me::get_registry();
-			auto e = reg.create_entity();
-			e.add_component(me::components::TagComponent{ path.stem().string() });
-			e.add_component(me::components::TransformComponent{ {0,0,0}, {0,0,0}, {1,1,1} });
-			e.add_component(me::components::Model3DComponent{ me::assets::load_model(relative_vfs.c_str()), me::Color::white });
+			if (on_spawn_model) on_spawn_model(relative_vfs);
 
 		} else if (ext == ".wav" || ext == ".ogg" || ext == ".mp3") {
 			// Preview at full volume, centered in the stereo field.

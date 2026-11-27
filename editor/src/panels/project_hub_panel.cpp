@@ -1,4 +1,5 @@
 #include "editor/panels/project_hub_panel.hpp"
+#include "editor/ui/toast.hpp"
 #include "editor/ui/ui.hpp"
 #include "editor/utils/file_dialogs.hpp"
 
@@ -20,7 +21,7 @@ namespace editor {
 		// multi-byte characters stay whole.
 		std::string elide_left(const std::string& path, float max_w) {
 			if (ImGui::CalcTextSize(path.c_str()).x <= max_w) return path;
-			const std::string ellipsis = "â¦";
+			const std::string ellipsis = "\xE2\x80\xA6"; // U+2026 "…", escaped so no source-encoding mix-up can mangle it
 			for (size_t pos = path.find('/'); pos != std::string::npos; pos = path.find('/', pos + 1)) {
 				std::string candidate = ellipsis + path.substr(pos);
 				if (ImGui::CalcTextSize(candidate.c_str()).x <= max_w) return candidate;
@@ -133,6 +134,7 @@ namespace editor {
 		ImGui::PopStyleVar();
 
 		ImGui::End();
+		ui::draw_toasts(); // e.g. a project that failed to open
 		rlImGuiEnd();
 	}
 

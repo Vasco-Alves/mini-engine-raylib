@@ -1,4 +1,6 @@
 #include "editor/panels/viewport_panel.hpp"
+#include "editor/core/spawn.hpp"
+#include "editor/ui/toast.hpp"
 #include "editor/ui/ui.hpp"
 #include <imgui.h>
 #include <rlImGui.h>
@@ -7,6 +9,12 @@
 #include "editor/core/editor_app.hpp"
 #include <mini-engine-raylib/core/events.hpp>
 #include <mini-engine-raylib/core/engine.hpp>
+#include <mini-engine-raylib/render/bvh.hpp>
+#include <algorithm>
+#include <cctype>
+#include <cfloat>
+#include <cmath>
+#include <filesystem>
 
 namespace editor {
 
@@ -32,6 +40,72 @@ namespace editor {
 		EndTextureMode();
 	}
 
+	Ray ViewportPanel::mouse_ray(Vector2 viewport_pos, const me::components::TransformComponent& cam_transform,
+		const me::components::CameraComponent& camera) const {
+		const ImVec2 mouse_pos = ImGui::GetMousePos();
+		const Vector2 rel_mouse = { mouse_pos.x - viewport_pos.x, mouse_pos.y - viewport_pos.y };
+		const float nx = (2.0f * rel_mouse.x) / m_Bounds.x - 1.0f;
+		const float ny = 1.0f - (2.0f * rel_mouse.y) / m_Bounds.y;
+
+		const Matrix view = MatrixLookAt(cam_transform.position, camera.target, camera.up);
+		const Matrix proj = MatrixPerspective(camera.fov * DEG2RAD, m_Bounds.x / m_Bounds.y, 0.01f, 1000.0f);
+		const Matrix inv = MatrixInvert(MatrixMultiply(view, proj));
+
+		const float wx = inv.m0 * nx + inv.m4 * ny + inv.m8 + inv.m12;
+		const float wy = inv.m1 * nx + inv.m5 * ny + inv.m9 + inv.m13;
+		const float wz = inv.m2 * nx + inv.m6 * ny + inv.m10 + inv.m14;
+		const float ww = inv.m3 * nx + inv.m7 * ny + inv.m11 + inv.m15;
+
+		Ray ray;
+		ray.position = cam_transform.position;
+		ray.direction = Vector3Normalize(Vector3Subtract({ wx / ww, wy / ww, wz / ww }, ray.position));
+		return ray;
+	}
+
+	void ViewportPanel::handle_asset_drop(const std::string& vfs_path, const Ray& ray, editor::CommandHistory& command_history) {
+		std::string ext = std::filesystem::path(vfs_path).extension().string();
+		std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+		const std::string file = std::filesystem::path(vfs_path).filename().string();
+		auto& reg = me::get_registry();
+
+		// The exact surface under the mouse: the path tracer's CPU BVH, built for
+		// this one drop (model BVHs are cached, so it's only the top level).
+		me::raytracing::BVH bvh;
+		bvh.build(reg);
+		const Vector3 d = ray.direction;
+		const Vector3 inv_dir = {
+			1.0f / (std::abs(d.x) > 1e-8f ? d.x : 1e-8f),
+			1.0f / (std::abs(d.y) > 1e-8f ? d.y : 1e-8f),
+			1.0f / (std::abs(d.z) > 1e-8f ? d.z : 1e-8f) };
+		const auto hit = bvh.traverse(ray.position, d, inv_dir, FLT_MAX, reg);
+
+		if (ext == ".glb" || ext == ".obj") {
+			// On the surface under the mouse; over empty space, on the ground plane
+			// (or a few units ahead when the mouse points above the horizon).
+			Vector3 at;
+			if (hit) at = hit->hit_point;
+			else if (d.y < -1e-4f) at = Vector3Add(ray.position, Vector3Scale(d, -ray.position.y / d.y));
+			else at = Vector3Add(ray.position, Vector3Scale(d, 8.0f));
+			const auto id = spawn_model(reg, command_history, vfs_path, at);
+			me::get_event_bus().publish<me::events::EntitySelectedEvent>(id);
+		} else if (ext == ".lua") {
+			if (!hit || hit->entity == me::entity::null) {
+				ui::toast(ui::ToastKind::Warning, "Drop " + file + " onto an object to attach it.");
+				return;
+			}
+			std::string name = "the object";
+			if (auto* tag = reg.try_get_component<me::components::TagComponent>(hit->entity))
+				if (!tag->name.empty()) name = tag->name;
+			if (attach_script(reg, command_history, hit->entity, vfs_path))
+				ui::toast(ui::ToastKind::Success, "Attached " + file + " to " + name + ".");
+			else
+				ui::toast(ui::ToastKind::Info, name + " already runs " + file + ".");
+			me::get_event_bus().publish<me::events::EntitySelectedEvent>(hit->entity);
+		} else {
+			ui::toast(ui::ToastKind::Info, "Drop models (.glb, .obj) here to place them, or .lua scripts onto an object.");
+		}
+	}
+
 	void ViewportPanel::on_imgui_render(me::components::TransformComponent& cam_transform, me::components::CameraComponent& camera, me::Entity selected_entity, int gizmo_type, editor::CommandHistory& command_history, Texture2D* raytraced_texture, bool is_render_mode, bool is_play_mode, me::systems::RaytracerSystem* raytracer) {
 		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2{ 0, 0 });
 		ImGui::Begin("Scene View");
@@ -53,6 +127,16 @@ namespace editor {
 		} else {
 			// Standard OpenGL Real-Time Viewport
 			rlImGuiImageRenderTexture(&m_Texture);
+		}
+
+		// Content Browser drops (Edit mode): models land where the mouse points,
+		// scripts attach to the object under it.
+		if (!is_render_mode && !is_play_mode && ImGui::BeginDragDropTarget()) {
+			if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("CONTENT_BROWSER_ITEM")) {
+				handle_asset_drop((const char*)payload->Data,
+					mouse_ray({ viewportPos.x, viewportPos.y }, cam_transform, camera), command_history);
+			}
+			ImGui::EndDragDropTarget();
 		}
 
 		// Mode identity: frame the viewport in the mode's color so the editor state reads at a glance (green = playing, purple = rendering).
@@ -181,25 +265,7 @@ namespace editor {
 				Vector2 rel_mouse = { mouse_pos.x - viewportPos.x, mouse_pos.y - viewportPos.y };
 
 				if (rel_mouse.x >= 0 && rel_mouse.x <= m_Bounds.x && rel_mouse.y >= 0 && rel_mouse.y <= m_Bounds.y) {
-					float nx = (2.0f * rel_mouse.x) / m_Bounds.x - 1.0f;
-					float ny = 1.0f - (2.0f * rel_mouse.y) / m_Bounds.y;
-
-					Matrix view = MatrixLookAt(
-						{ cam_transform.position.x, cam_transform.position.y, cam_transform.position.z },
-						{ camera.target.x, camera.target.y, camera.target.z },
-						{ camera.up.x, camera.up.y, camera.up.z }
-					);
-					Matrix proj = MatrixPerspective(camera.fov * DEG2RAD, m_Bounds.x / m_Bounds.y, 0.01f, 1000.0f);
-					Matrix viewProjInv = MatrixInvert(MatrixMultiply(view, proj));
-
-					float wx = viewProjInv.m0 * nx + viewProjInv.m4 * ny + viewProjInv.m8 * 1.0f + viewProjInv.m12;
-					float wy = viewProjInv.m1 * nx + viewProjInv.m5 * ny + viewProjInv.m9 * 1.0f + viewProjInv.m13;
-					float wz = viewProjInv.m2 * nx + viewProjInv.m6 * ny + viewProjInv.m10 * 1.0f + viewProjInv.m14;
-					float ww = viewProjInv.m3 * nx + viewProjInv.m7 * ny + viewProjInv.m11 * 1.0f + viewProjInv.m15;
-
-					Ray ray;
-					ray.position = { cam_transform.position.x, cam_transform.position.y, cam_transform.position.z };
-					ray.direction = Vector3Normalize(Vector3Subtract({ wx / ww, wy / ww, wz / ww }, ray.position));
+					const Ray ray = mouse_ray({ viewportPos.x, viewportPos.y }, cam_transform, camera);
 
 					float closest_dist = FLT_MAX;
 					me::entity::entity_id hit_entity = me::entity::null;
@@ -245,24 +311,8 @@ namespace editor {
 			Vector2 rel_mouse = { mouse_pos.x - viewportPos.x, mouse_pos.y - viewportPos.y };
 
 			if (rel_mouse.x >= 0 && rel_mouse.x <= m_Bounds.x && rel_mouse.y >= 0 && rel_mouse.y <= m_Bounds.y) {
-				float nx = (2.0f * rel_mouse.x) / m_Bounds.x - 1.0f;
-				float ny = 1.0f - (2.0f * rel_mouse.y) / m_Bounds.y;
-
-				Matrix view = MatrixLookAt(
-					{ cam_transform.position.x, cam_transform.position.y, cam_transform.position.z },
-					{ camera.target.x, camera.target.y, camera.target.z },
-					{ camera.up.x, camera.up.y, camera.up.z });
-				Matrix proj = MatrixPerspective(camera.fov * DEG2RAD, m_Bounds.x / m_Bounds.y, 0.01f, 1000.0f);
-				Matrix viewProjInv = MatrixInvert(MatrixMultiply(view, proj));
-
-				float wx = viewProjInv.m0 * nx + viewProjInv.m4 * ny + viewProjInv.m8 + viewProjInv.m12;
-				float wy = viewProjInv.m1 * nx + viewProjInv.m5 * ny + viewProjInv.m9 + viewProjInv.m13;
-				float wz = viewProjInv.m2 * nx + viewProjInv.m6 * ny + viewProjInv.m10 + viewProjInv.m14;
-				float ww = viewProjInv.m3 * nx + viewProjInv.m7 * ny + viewProjInv.m11 + viewProjInv.m15;
-
-				Vector3 origin = { cam_transform.position.x, cam_transform.position.y, cam_transform.position.z };
-				Vector3 dir = Vector3Normalize(Vector3Subtract({ wx / ww, wy / ww, wz / ww }, origin));
-				raytracer->focus_on_ray(me::get_registry(), origin, dir);
+				const Ray ray = mouse_ray({ viewportPos.x, viewportPos.y }, cam_transform, camera);
+				raytracer->focus_on_ray(me::get_registry(), ray.position, ray.direction);
 			}
 		}
 

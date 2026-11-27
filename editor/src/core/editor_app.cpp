@@ -1,5 +1,7 @@
 #include "editor/core/editor_app.hpp"
 #include "editor/core/entity_commands.hpp"
+#include "editor/core/spawn.hpp"
+#include "editor/ui/toast.hpp"
 #include "editor/ui/ui.hpp"
 #include "editor/utils/file_dialogs.hpp"
 
@@ -85,6 +87,19 @@ namespace editor {
 			save_engine_config();
 			};
 
+		// Content Browser double-click on a model: add it where the editor view
+		// looks (dragging it into the viewport places it under the mouse).
+		m_BrowserPanel.on_spawn_model = [this](const std::string& vfs_path) {
+			if (m_SceneState == SceneState::Play) {
+				// Play runs on a copy of the scene that Stop throws away.
+				ui::toast(ui::ToastKind::Info, "Stop playing to add models to the scene.");
+				return;
+			}
+			const auto id = spawn_model(me::get_registry(), m_CommandHistory, vfs_path,
+				view_spawn_point(m_EditorCameraTransform.position, m_EditorCamera.target));
+			me::get_event_bus().publish<me::events::EntitySelectedEvent>(id);
+			};
+
 		load_engine_config();
 		m_ViewportPanel.on_start();
 		apply_frame_pacing();
@@ -111,7 +126,27 @@ namespace editor {
 
 	void EditorApp::subcribe_events() {
 		auto& bus = me::get_event_bus();
-		bus.subscribe<me::events::LogEvent>([](auto* e) { ConsolePanel::add_log(e->message, e->level); });
+		bus.subscribe<me::events::LogEvent>([](auto* e) {
+			ConsolePanel::add_log(e->message, e->level);
+			if (e->level == me::logger::LogLevel::Info) return;
+
+			// Warnings and errors also show as a notice, so they're seen with
+			// the Console closed: the first line (details stay in the Console),
+			// one notice per level so a burst updates it instead of stacking.
+			std::string line = e->message.substr(0, e->message.find('\n'));
+			if (line.size() != e->message.size()) {
+				while (!line.empty() && (line.back() == ':' || line.back() == ' ')) line.pop_back();
+				line += " (details in the Console)";
+			}
+			if (line.size() > 180) {
+				size_t cut = 177; // don't split a UTF-8 character
+				while (cut > 0 && (static_cast<unsigned char>(line[cut]) & 0xC0) == 0x80) --cut;
+				line = line.substr(0, cut) + "...";
+			}
+			const bool error = (e->level == me::logger::LogLevel::Error);
+			ui::toast(error ? ui::ToastKind::Error : ui::ToastKind::Warning, std::move(line),
+				error ? "log.error" : "log.warning");
+			});
 		bus.subscribe<me::events::SceneLoadedEvent>([this](auto* e) {
 			// Every load rebuilds all entities under new ids, so the undo
 			// history (and the selection) can't survive the swap.
@@ -454,6 +489,7 @@ namespace editor {
 			std::string path = me::vfs::resolve(m_PendingLayoutSave);
 			ImGui::SaveIniSettingsToDisk(path.c_str());
 			me::logger::info("Saved layout to: " + path);
+			ui::toast(ui::ToastKind::Success, "Layout saved");
 			m_PendingLayoutSave.clear();
 		}
 
@@ -482,6 +518,8 @@ namespace editor {
 		// --- Draw Panels (per-mode visibility; toggled in View > Panels) ---
 		PanelSet& panels = active_panels();
 
+		// The Hierarchy's "+" menu places new entities where the editor view looks.
+		m_HierarchyPanel.set_view(m_EditorCameraTransform.position, m_EditorCamera.target);
 		if (panels.hierarchy) m_HierarchyPanel.on_imgui_render(m_CommandHistory);
 		me::Entity selected_entity = m_HierarchyPanel.get_selected_entity();
 
@@ -545,6 +583,7 @@ namespace editor {
 
 		draw_overlays();
 		draw_modals();
+		ui::draw_toasts();
 
 		rlImGuiEnd();
 	}
@@ -816,9 +855,11 @@ namespace editor {
 		// An untitled scene (e.g. a fresh project with no scenes) has no path yet —
 		// route Save to Save As so the user names the file instead of failing.
 		if (m_CurrentScenePath.empty()) { open_save_as_modal(); return false; }
-		me::scene_manager::save(m_CurrentScenePath);
+		// A failed write leaves the scene dirty; its error shows as a notice.
+		if (!me::scene_manager::save(m_CurrentScenePath)) return false;
 		save_animation_sidecar();
 		m_SceneDirty = false;
+		ui::toast(ui::ToastKind::Success, "Saved " + m_CurrentScenePath.substr(m_CurrentScenePath.find_last_of('/') + 1));
 		return true;
 	}
 
@@ -900,6 +941,7 @@ namespace editor {
 
 		me::logger::info("Saved shipped default (" + std::string(render ? "Render" : "Edit") + ") to: " + file.string());
 		me::logger::info("To ship it with the app, copy assets/layouts/ into editor/assets/ in the repo.");
+		ui::toast(ui::ToastKind::Success, std::string("Saved as the default ") + (render ? "Render" : "Edit") + " layout");
 	}
 
 	void EditorApp::apply_frame_pacing() {
@@ -1180,9 +1222,13 @@ namespace editor {
 			j["rt"] = rt;
 		}
 		std::ofstream ofs(out / "game_config.json");
-		if (ofs) ofs << j.dump(4);
+		if (!ofs || !(ofs << j.dump(4))) {
+			me::logger::error("Export failed writing game_config.json in: " + out.string());
+			return;
+		}
 
 		me::logger::info("Game exported to: " + out.string());
+		ui::toast(ui::ToastKind::Success, "Exported " + name + " to " + out.string());
 		editor::utils::open_folder_dialog(out.string());
 	}
 
@@ -1936,8 +1982,7 @@ namespace editor {
 				if (filename.find(".json") == std::string::npos) filename += ".json";
 				m_CurrentScenePath = "game://scenes/" + filename;
 				new_scene();
-				save_scene();
-				remember_last_scene();
+				if (save_scene()) remember_last_scene();
 				m_ShowNewSceneModal = false;
 				ImGui::CloseCurrentPopup();
 			}
@@ -1958,15 +2003,22 @@ namespace editor {
 			if (button(ICON_FA_FLOPPY_DISK "  Save", Kind::Primary, button_size) || entered) {
 				std::string filename = std::string(m_NewSceneInput);
 				if (filename.find(".json") == std::string::npos) filename += ".json";
+				const std::string previous_path = m_CurrentScenePath;
 				m_CurrentScenePath = "game://scenes/" + filename;
-				save_scene();
-				remember_last_scene();
-				me::logger::info("Saved scene as " + m_CurrentScenePath);
+				const bool saved = save_scene();
+				if (saved) {
+					remember_last_scene();
+					me::logger::info("Saved scene as " + m_CurrentScenePath);
+				} else {
+					m_CurrentScenePath = previous_path; // nothing was written under the new name
+				}
 				m_ShowSaveAsModal = false;
 				ImGui::CloseCurrentPopup();
 				// If this Save As was the "Save" answer to an unsaved-changes prompt,
-				// the queued action (exit / new / open) was waiting for a name.
-				if (m_PendingAction != PendingAction::None) perform_pending_action();
+				// the queued action (exit / new / open) was waiting for a name. A
+				// failed write cancels it, so the unsaved changes aren't dropped.
+				if (saved && m_PendingAction != PendingAction::None) perform_pending_action();
+				else m_PendingAction = PendingAction::None;
 			}
 			ImGui::SameLine();
 			if (button("Cancel", Kind::Secondary, button_size) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
@@ -2143,7 +2195,9 @@ namespace editor {
 				ImGui::CloseCurrentPopup();
 				// If the scene was untitled, save_scene() opened Save As instead;
 				// the parked action runs once a name is chosen (see Save As modal).
+				// A failed write cancels it instead, keeping the changes.
 				if (saved) perform_pending_action();
+				else if (!m_ShowSaveAsModal) m_PendingAction = PendingAction::None;
 			}
 			ImGui::SameLine();
 			if (button("Don't Save", Kind::Secondary, bsize)) {

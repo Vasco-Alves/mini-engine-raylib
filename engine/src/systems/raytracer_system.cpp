@@ -289,7 +289,7 @@ namespace me::systems {
 		return true;
 	}
 
-	void RaytracerSystem::export_to_png(const std::string& filepath) {
+	bool RaytracerSystem::export_to_png(const std::string& filepath) {
 		if (current_backend == RenderBackend::GPU && m_OutputTexture.id != 0) {
 			m_PixelData.resize(m_Width * m_Height);
 			auto* pixels = (::Color*)rlReadTexturePixels(
@@ -307,8 +307,12 @@ namespace me::systems {
 			.mipmaps = 1,
 			.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8
 		};
-		ExportImage(img, filepath.c_str());
+		if (!ExportImage(img, filepath.c_str())) {
+			me::logger::error("Could not save the render to: " + filepath);
+			return false;
+		}
 		me::logger::info("Raytrace image saved to: " + filepath);
+		return true;
 	}
 
 	void RaytracerSystem::on_update(me::Registry& registry, const me::components::CameraComponent& camera, const me::components::TransformComponent& cam_transform) {
