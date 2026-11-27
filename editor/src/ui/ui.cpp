@@ -1,5 +1,6 @@
 #include "editor/ui/ui.hpp"
 
+#include <imgui_internal.h> // ArrowButtonEx (sized arrow buttons)
 #include <raylib.h>
 #include <extras/FA6FreeSolidFontData.h>
 
@@ -205,7 +206,31 @@ namespace editor::ui {
 		ImGui::PushStyleColor(ImGuiCol_ButtonHovered, k.hovered);
 		ImGui::PushStyleColor(ImGuiCol_ButtonActive, k.active);
 		ImGui::PushStyleColor(ImGuiCol_Text, k.text);
+
+		// A button given a width narrower than its label plus padding (an icon
+		// button) would start the label at the padding and look off-center:
+		// shrink the padding so the label sits in the middle.
+		const ImGuiStyle& style = ImGui::GetStyle();
+		float pad_x = style.FramePadding.x;
+		if (size.x > 0.0f) {
+			const float label_w = ImGui::CalcTextSize(label, nullptr, true).x;
+			if (label_w + pad_x * 2.0f > size.x) pad_x = std::max(0.0f, (size.x - label_w) * 0.5f);
+		}
+		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(pad_x, style.FramePadding.y));
 		bool pressed = ImGui::Button(label, size);
+		ImGui::PopStyleVar();
+		ImGui::PopStyleColor(4);
+		return pressed;
+	}
+
+	bool arrow_button(const char* id, ImGuiDir dir, Kind kind, const ImVec2& size) {
+		const KindColors k = kind_colors(kind);
+		ImGui::PushStyleColor(ImGuiCol_Button, k.normal);
+		ImGui::PushStyleColor(ImGuiCol_ButtonHovered, k.hovered);
+		ImGui::PushStyleColor(ImGuiCol_ButtonActive, k.active);
+		ImGui::PushStyleColor(ImGuiCol_Text, k.text);
+		const ImVec2 sz(size.x > 0.0f ? size.x : ImGui::GetFrameHeight(), size.y > 0.0f ? size.y : ImGui::GetFrameHeight());
+		bool pressed = ImGui::ArrowButtonEx(id, dir, sz);
 		ImGui::PopStyleColor(4);
 		return pressed;
 	}

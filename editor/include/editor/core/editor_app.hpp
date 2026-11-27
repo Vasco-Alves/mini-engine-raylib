@@ -144,6 +144,8 @@ namespace editor {
 		std::string m_CurrentScenePath;
 		SceneState m_SceneState = SceneState::Edit;
 		std::vector<std::string> m_RecentProjects;
+		// Folder the last project was created in: the hub offers it again.
+		std::string m_LastProjectLocation;
 		// Per-project last-edited scene (project folder -> vfs scene path), so a
 		// project reopens where you left off instead of a fixed "main.json".
 		std::map<std::string, std::string> m_LastScenes;

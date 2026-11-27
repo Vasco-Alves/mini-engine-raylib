@@ -675,6 +675,10 @@ namespace editor {
 	// ====================================================================
 
 	void EditorApp::create_project(const std::filesystem::path& path) {
+		// The hub offers the same folder for the next new project.
+		m_LastProjectLocation = path.parent_path().generic_string();
+		m_HubPanel.set_project_location(m_LastProjectLocation);
+
 		me::vfs::mount("game", (path / "assets").string());
 		me::fs::create_directory("game://scenes");
 		me::fs::create_directory("game://scripts");
@@ -1219,6 +1223,7 @@ namespace editor {
 						m_LastScenes[project] = scene.get<std::string>();
 				}
 				if (j.contains("ui_scale")) ui::set_ui_scale(j["ui_scale"].get<float>());
+				if (j.contains("last_project_location")) m_LastProjectLocation = j["last_project_location"].get<std::string>();
 				if (j.contains("auto_mode_layouts")) m_AutoModeLayouts = j["auto_mode_layouts"].get<bool>();
 
 				auto read_panels = [](PanelSet& p, const nlohmann::json& pj) {
@@ -1233,6 +1238,13 @@ namespace editor {
 				if (j.contains("panels_render")) read_panels(m_PanelsRender, j["panels_render"]);
 			} catch (...) {}
 		}
+
+		// New projects go where the last one was created, else next to the
+		// most recent project.
+		if (!m_LastProjectLocation.empty())
+			m_HubPanel.set_project_location(m_LastProjectLocation);
+		else if (!m_RecentProjects.empty())
+			m_HubPanel.set_project_location(std::filesystem::path(m_RecentProjects.front()).parent_path().generic_string());
 	}
 
 	void EditorApp::save_engine_config() {
@@ -1240,6 +1252,7 @@ namespace editor {
 		j["recent_projects"] = m_RecentProjects;
 		j["last_scenes"] = m_LastScenes;
 		j["ui_scale"] = ui::ui_scale();
+		if (!m_LastProjectLocation.empty()) j["last_project_location"] = m_LastProjectLocation;
 		j["auto_mode_layouts"] = m_AutoModeLayouts;
 
 		auto write_panels = [](const PanelSet& p) {
@@ -1511,7 +1524,7 @@ namespace editor {
 
 				// Play options: which renderer Play uses.
 				ImGui::SameLine(0.0f, 1.0f);
-				if (button(ICON_FA_CARET_DOWN "##PlayOptions", Kind::Success, ImVec2(caret_w, 0.0f)))
+				if (arrow_button("##PlayOptions", ImGuiDir_Down, Kind::Success, ImVec2(caret_w, frame_h)))
 					ImGui::OpenPopup("##PlayOptionsPopup");
 				tooltip("Play options");
 				if (ImGui::BeginPopup("##PlayOptionsPopup")) {

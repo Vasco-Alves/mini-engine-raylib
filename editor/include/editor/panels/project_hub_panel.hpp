@@ -17,6 +17,8 @@ namespace editor {
 		void unload_background();
 
 		void set_recent_projects(const std::vector<std::string>& recents) { m_RecentProjects = recents; }
+		// Folder new projects are created in (remembered by the editor config).
+		void set_project_location(const std::string& location);
 
 		// Callbacks back to the Editor App
 		std::function<void(const std::filesystem::path&)> on_project_open;
@@ -27,6 +29,10 @@ namespace editor {
 	private:
 		void draw_new_project();
 		void draw_recent_projects();
+		// Folder picker for the new-project location; returns "" if cancelled.
+		std::string pick_location();
+		// "Open...": a project folder that isn't in the recents list.
+		void open_existing_project();
 
 	private:
 		char m_ProjectName[128] = "MyGame";

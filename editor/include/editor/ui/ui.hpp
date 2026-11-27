@@ -74,6 +74,10 @@ namespace editor::ui {
 
 	bool button(const char* label, Kind kind = Kind::Secondary, const ImVec2& size = ImVec2(0, 0));
 
+	// Button with ImGui's own triangle (e.g. a dropdown next to another button).
+	// Unlike an icon glyph it is centered by geometry, not by font metrics.
+	bool arrow_button(const char* id, ImGuiDir dir, Kind kind, const ImVec2& size = ImVec2(0, 0));
+
 	// Square icon button for toolbars; `selected` shows it in the accent color.
 	bool icon_button(const char* icon, bool selected = false, float size = 0.0f);
 

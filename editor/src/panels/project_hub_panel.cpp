@@ -15,6 +15,21 @@ namespace editor {
 
 	namespace {
 
+		// Fits a path into `max_w` by eliding its start at a folder boundary
+		// (".../MiniEngine/MyGame"). It only cuts at '/', so names with
+		// multi-byte characters stay whole.
+		std::string elide_left(const std::string& path, float max_w) {
+			if (ImGui::CalcTextSize(path.c_str()).x <= max_w) return path;
+			const std::string ellipsis = "â¦";
+			for (size_t pos = path.find('/'); pos != std::string::npos; pos = path.find('/', pos + 1)) {
+				std::string candidate = ellipsis + path.substr(pos);
+				if (ImGui::CalcTextSize(candidate.c_str()).x <= max_w) return candidate;
+			}
+			// Even the last folder is too long: show it whole.
+			const size_t last = path.find_last_of('/');
+			return last == std::string::npos ? path : ellipsis + path.substr(last);
+		}
+
 		// Small dim caps label above a group ("NEW PROJECT").
 		void group_label(const char* text) {
 			ImGui::PushFont(nullptr, ui::kFontSizeSmall);
@@ -122,60 +137,64 @@ namespace editor {
 	}
 
 	// ------------------------------------------------------------------
-	// NEW PROJECT: name + location -> creates <location>/<name>/ and
-	// scaffolds the project (assets folders + demo scene) inside it.
+	// NEW PROJECT: a name plus the folder it goes in (remembered between
+	// sessions) creates <location>/<name>/ and scaffolds the project
+	// (assets folders + demo scene) inside it. With no folder chosen yet,
+	// Create asks for one.
 	// ------------------------------------------------------------------
 	void ProjectHubPanel::draw_new_project() {
+		const ImGuiStyle& style = ImGui::GetStyle();
 		const float frame_h = ImGui::GetFrameHeight();
+		ImGui::AlignTextToFramePadding(); // same header height as the recents column
 		group_label("NEW PROJECT");
-		ImGui::Spacing();
 
 		ui::dim_text("Name");
 		ImGui::SetNextItemWidth(-FLT_MIN);
-		ImGui::InputTextWithHint("##Name", "MyGame", m_ProjectName, sizeof(m_ProjectName));
+		const bool entered = ImGui::InputTextWithHint("##Name", "MyGame", m_ProjectName, sizeof(m_ProjectName),
+			ImGuiInputTextFlags_EnterReturnsTrue);
 
+		// Location: the full target path, with a link to change the folder.
 		ImGui::Spacing();
 		ui::dim_text("Location");
-		ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - frame_h - ImGui::GetStyle().ItemSpacing.x);
-		ImGui::InputTextWithHint("##Location", "Choose a folder", m_ProjectLocation, sizeof(m_ProjectLocation));
+		const std::string name = m_ProjectName;
+		const bool has_location = m_ProjectLocation[0] != '\0';
+		const char* change_label = has_location ? "Change..." : "Choose...";
+		const float change_w = ImGui::CalcTextSize(change_label).x + style.FramePadding.x * 2.0f;
+		const float row_x = ImGui::GetCursorScreenPos().x;
+		const float row_w = ImGui::GetContentRegionAvail().x;
+		ImGui::AlignTextToFramePadding();
+		if (!has_location) {
+			ImGui::TextColored(ui::col::text_faint, "No folder chosen yet");
+		} else {
+			const std::string target = name.empty()
+				? std::string(m_ProjectLocation) : std::string(m_ProjectLocation) + "/" + name;
+			const std::string shown = elide_left(target, row_w - change_w - style.ItemSpacing.x);
+			ImGui::TextColored(ui::col::text_dim, "%s", shown.c_str());
+			ui::tooltip(("Creates " + target).c_str());
+		}
 		ImGui::SameLine();
-		if (ui::button(ICON_FA_FOLDER_OPEN "##Browse", ui::Kind::Secondary, ImVec2(frame_h, frame_h))) {
-			std::string dir = editor::utils::select_folder_dialog("Choose where to create the project", m_ProjectLocation);
-			if (!dir.empty()) {
-				std::replace(dir.begin(), dir.end(), '\\', '/');
-				snprintf(m_ProjectLocation, sizeof(m_ProjectLocation), "%s", dir.c_str());
-			}
-		}
-		ui::tooltip("Browse...");
+		ImGui::SetCursorScreenPos(ImVec2(row_x + row_w - change_w, ImGui::GetCursorScreenPos().y));
+		ImGui::PushStyleColor(ImGuiCol_Text, ui::col::accent_text);
+		if (ui::button(change_label, ui::Kind::Ghost)) pick_location();
+		ImGui::PopStyleColor();
+		ui::tooltip("The folder new projects are created in");
 
-		// Live preview of the folder the project will live in.
-		std::string name = m_ProjectName;
-		std::string location = m_ProjectLocation;
-		std::string full_path = (location.empty() || name.empty()) ? "" : location + "/" + name;
-		if (!full_path.empty()) {
-			ImGui::PushFont(nullptr, ui::kFontSizeSmall);
-			ImGui::PushTextWrapPos(0.0f);
-			ImGui::TextColored(ui::col::text_faint, "Creates %s", full_path.c_str());
-			ImGui::PopTextWrapPos();
-			ImGui::PopFont();
-		}
-
-		ImGui::Dummy(ImVec2(0.0f, 8.0f));
-		if (ui::button(ICON_FA_PLUS "  Create Project", ui::Kind::Primary, ImVec2(-FLT_MIN, frame_h + 12.0f))) {
+		ImGui::Dummy(ImVec2(0.0f, 10.0f));
+		const bool create = ui::button(ICON_FA_PLUS "  Create Project", ui::Kind::Primary, ImVec2(-FLT_MIN, frame_h + 12.0f));
+		if (create || entered) {
 			m_Error.clear();
 			if (name.empty()) {
 				m_Error = "Enter a project name.";
 			} else if (name.find('/') != std::string::npos || name.find('\\') != std::string::npos) {
 				m_Error = "The project name can't contain slashes.";
-			} else if (location.empty()) {
-				m_Error = "Choose a location for the project.";
-			} else {
+			} else if (has_location || !pick_location().empty()) {
+				const std::string full_path = std::string(m_ProjectLocation) + "/" + name;
 				std::error_code ec;
 				std::filesystem::create_directories(full_path, ec);
 				if (ec || !std::filesystem::exists(full_path)) {
 					m_Error = "Could not create the project folder - check the path and permissions.";
 				} else if (me::fs::exists((std::filesystem::path(full_path) / "assets").string())) {
-					// A project already lives there — just open it.
+					// A project already lives there: just open it.
 					if (on_project_open) on_project_open(full_path);
 				} else {
 					if (on_project_create) on_project_create(full_path);
@@ -183,29 +202,12 @@ namespace editor {
 			}
 		}
 
-		// ------------------------------------------------------------------
-		// OPEN EXISTING: browse straight to a project folder.
-		// ------------------------------------------------------------------
 		ImGui::Spacing();
-		ImGui::PushStyleVar(ImGuiStyleVar_SeparatorTextAlign, ImVec2(0.5f, 0.5f));
-		ImGui::PushStyleColor(ImGuiCol_Text, ui::col::text_faint);
-		ImGui::SeparatorText("or");
-		ImGui::PopStyleColor();
-		ImGui::PopStyleVar();
-		ImGui::Spacing();
-
-		if (ui::button(ICON_FA_FOLDER_OPEN "  Open Project...", ui::Kind::Secondary, ImVec2(-FLT_MIN, frame_h + 8.0f))) {
-			m_Error.clear();
-			std::string dir = editor::utils::select_folder_dialog("Open a project folder", location);
-			if (!dir.empty()) {
-				std::replace(dir.begin(), dir.end(), '\\', '/');
-				if (me::fs::exists((std::filesystem::path(dir) / "assets").string())) {
-					if (on_project_open) on_project_open(dir);
-				} else {
-					m_Error = "That folder doesn't look like a project (no assets/ inside).";
-				}
-			}
-		}
+		ImGui::PushFont(nullptr, ui::kFontSizeSmall);
+		ImGui::PushTextWrapPos(0.0f);
+		ImGui::TextColored(ui::col::text_faint, "New projects include a demo scene to play and render.");
+		ImGui::PopTextWrapPos();
+		ImGui::PopFont();
 
 		if (!m_Error.empty()) {
 			ImGui::Spacing();
@@ -217,12 +219,48 @@ namespace editor {
 		}
 	}
 
+	std::string ProjectHubPanel::pick_location() {
+		std::string dir = editor::utils::select_folder_dialog("Choose where to create the project", m_ProjectLocation);
+		if (!dir.empty()) set_project_location(dir);
+		return dir;
+	}
+
+	void ProjectHubPanel::set_project_location(const std::string& location) {
+		std::string loc = location;
+		std::replace(loc.begin(), loc.end(), '\\', '/');
+		while (loc.size() > 1 && loc.back() == '/') loc.pop_back();
+		snprintf(m_ProjectLocation, sizeof(m_ProjectLocation), "%s", loc.c_str());
+	}
+
+	void ProjectHubPanel::open_existing_project() {
+		m_Error.clear();
+		std::string dir = editor::utils::select_folder_dialog("Open a project folder", m_ProjectLocation);
+		if (dir.empty()) return;
+		std::replace(dir.begin(), dir.end(), '\\', '/');
+		if (me::fs::exists((std::filesystem::path(dir) / "assets").string())) {
+			if (on_project_open) on_project_open(dir);
+		} else {
+			m_Error = "That folder doesn't look like a project (no assets/ inside).";
+		}
+	}
+
 	// ------------------------------------------------------------------
 	// RECENT PROJECTS: click to open; missing folders are flagged and can
 	// be dropped from the list (the x on hover, or right-click).
 	// ------------------------------------------------------------------
 	void ProjectHubPanel::draw_recent_projects() {
+		// Header: the label, and "Open..." for a project that isn't listed;
+		// opening an existing project belongs with the existing projects.
+		const float row_x = ImGui::GetCursorScreenPos().x;
+		const float row_w = ImGui::GetContentRegionAvail().x;
+		ImGui::AlignTextToFramePadding();
 		group_label("RECENT PROJECTS");
+		const char* open_label = ICON_FA_FOLDER_OPEN "  Open...";
+		const float open_w = ImGui::CalcTextSize(open_label).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+		ImGui::SameLine();
+		ImGui::SetCursorScreenPos(ImVec2(row_x + row_w - open_w, ImGui::GetCursorScreenPos().y));
+		if (ui::button(open_label, ui::Kind::Secondary)) open_existing_project();
+		ui::tooltip("Open a project folder that isn't in the list");
 		ImGui::Spacing();
 
 		ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::col::chrome);
