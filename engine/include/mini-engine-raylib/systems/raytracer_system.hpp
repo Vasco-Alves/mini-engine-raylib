@@ -163,7 +163,10 @@ namespace me::systems {
 		// allow_emissive lets the integrator suppress an emitter's surface
 		// contribution after a diffuse bounce (it was already counted by Next
 		// Event Estimation at the previous shading point), avoiding double-counting.
-		Vector3 trace_ray(const me::raytracing::Ray& ray, int depth, uint32_t& seed, bool allow_emissive = true);
+		// `throughput` is the path weight up to this ray (the product of the
+		// earlier bounce weights): the Russian roulette decides from it.
+		Vector3 trace_ray(const me::raytracing::Ray& ray, int depth, uint32_t& seed, bool allow_emissive = true,
+			Vector3 throughput = Vector3{ 1.0f, 1.0f, 1.0f });
 
 		// Visibility along a shadow ray: colored transmittance reaching the light
 		// (zero if an opaque surface blocks it; tinted by any glass it crosses).

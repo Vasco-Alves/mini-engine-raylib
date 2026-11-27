@@ -497,10 +497,13 @@ namespace me::systems {
 		return trans;
 	}
 
-	Vector3 RaytracerSystem::trace_ray(const me::raytracing::Ray& ray, int depth, uint32_t& seed, bool allow_emissive) {
+	Vector3 RaytracerSystem::trace_ray(const me::raytracing::Ray& ray, int depth, uint32_t& seed, bool allow_emissive,
+		Vector3 throughput) {
 		using namespace me::raytracing;
 
-		if (depth >= max_bounces)
+		// Hits 0..max_bounces are shaded, as in the GPU loop (bounce <= max_bounces):
+		// "Max Bounces = N" means N bounces after the camera ray's hit.
+		if (depth > max_bounces)
 			return { 0.0f, 0.0f, 0.0f };
 
 		// Pre-compute 1/dir; guards against exact zeros to avoid inf*0 NaNs.
@@ -683,20 +686,59 @@ namespace me::systems {
 			}
 		}
 
+		// ---- Continuation weight: what the light the bounce ray finds is
+		// multiplied by at this vertex. It doesn't depend on the sampled
+		// direction, so the roulette below can use it before sampling.
+		Vector3 weight = { 1.0f, 1.0f, 1.0f };
+		if (p.transmission > 0.0f) {
+			// Beer–Lambert: tint accrues only while traveling INSIDE the glass (a
+			// back-face hit means the segment just crossed was interior), so thick
+			// tinted glass looks denser than thin. Entry hits add no tint — their
+			// energy split is already handled by the Fresnel reflect/refract below.
+			if (!p.front_face) {
+				float d = p.hit_distance * p.tint_strength;
+				weight.x = std::pow(std::max(p.base_color.x, 0.001f), d);
+				weight.y = std::pow(std::max(p.base_color.y, 0.001f), d);
+				weight.z = std::pow(std::max(p.base_color.z, 0.001f), d);
+			}
+		} else {
+			// Weights gated by the toggles (match the skip test above): a disabled
+			// end contributes nothing, so the bounce magnitude is correct even
+			// though the single bounce ray goes one way. Cosine-weighted diffuse
+			// sampling cancels the BRDF's 1/pi and the cosine term, so a matte
+			// bounce carries the full albedo — the same fraction the direct term
+			// uses. Anything less darkens indirect light.
+			float sw = enable_reflections ? (1.0f - p.roughness) : 0.0f;
+			float dw = enable_indirect ? p.roughness : 0.0f;
+			float bw = sw + dw;
+			// Only smooth plastics reflect pure white; everything else uses base_color.
+			float white_blend = (1.0f - p.metallic) * (1.0f - p.roughness);
+			weight.x = std::lerp(p.base_color.x, 1.0f, white_blend) * bw;
+			weight.y = std::lerp(p.base_color.y, 1.0f, white_blend) * bw;
+			weight.z = std::lerp(p.base_color.z, 1.0f, white_blend) * bw;
+		}
+
+		// --- RUSSIAN ROULETTE (Arvo & Kirk 1990, as in PBRT and Mitsuba) ---
+		// The path continues with probability equal to the largest channel of its
+		// throughput (the weight the light found further along would carry) and
+		// the survivors are divided by it, which keeps the estimate unbiased.
+		// Paths that can no longer add much light are cut, and the survivors keep
+		// a weight of about 1. It starts after the third bounce, as in the GPU
+		// loop: cutting earlier saves time but adds more noise than it saves.
+		// This vertex's direct light counts either way.
+		Vector3 next_throughput = { throughput.x * weight.x, throughput.y * weight.y, throughput.z * weight.z };
 		float survival_p = 1.0f;
-
-		// --- RUSSIAN ROULETTE ---
-		if (depth >= 2) {
-			float max_channel = std::max({ p.base_color.x, p.base_color.y, p.base_color.z });
-			survival_p = std::clamp(max_channel, 0.1f, 0.95f);
-
-			if (random_float(seed) > survival_p) {
-				// Ray dies early! Return gathered light.
-				return Vector3{
-					p.base_color.x * (direct.x + ambient.x),
-					p.base_color.y * (direct.y + ambient.y),
-					p.base_color.z * (direct.z + ambient.z)
-				};
+		if (depth >= 3) {
+			float p_continue = std::min(1.0f, std::max({ next_throughput.x, next_throughput.y, next_throughput.z }));
+			if (p_continue < 1.0f) {
+				if (random_float(seed) >= p_continue) {
+					return Vector3{
+						p.base_color.x * (direct.x + ambient.x),
+						p.base_color.y * (direct.y + ambient.y),
+						p.base_color.z * (direct.z + ambient.z)
+					};
+				}
+				survival_p = p_continue;
 			}
 		}
 
@@ -765,53 +807,19 @@ namespace me::systems {
 			next_allow_emissive = (p.roughness < 0.1f) || !enable_indirect;
 		}
 
-		Vector3 bounce_color = trace_ray({ bounce_origin, bounce_dir }, depth + 1, seed, next_allow_emissive);
+		// The path weight carried on includes the roulette's compensation, as in
+		// the GPU loop, so deeper rolls see the same throughput there and here.
+		const float inv_p = 1.0f / survival_p;
+		Vector3 bounce_color = trace_ray({ bounce_origin, bounce_dir }, depth + 1, seed, next_allow_emissive,
+			Vector3Scale(next_throughput, inv_p));
 
-		// --- RR ENERGY COMPENSATION ---
-		bounce_color.x /= survival_p;
-		bounce_color.y /= survival_p;
-		bounce_color.z /= survival_p;
-
-		// ---- Combine bounce contribution ----
-		Vector3 bounce = { 0.0f, 0.0f, 0.0f };
-		if (p.transmission > 0.0f) {
-			// Beer–Lambert: tint accrues only while traveling INSIDE the glass (a
-			// back-face hit means the segment just crossed was interior), so thick
-			// tinted glass looks denser than thin. Entry hits add no tint — their
-			// energy split is already handled by the Fresnel reflect/refract above.
-			Vector3 absorb = { 1.0f, 1.0f, 1.0f };
-			if (!p.front_face) {
-				float d = p.hit_distance * p.tint_strength;
-				absorb.x = std::pow(std::max(p.base_color.x, 0.001f), d);
-				absorb.y = std::pow(std::max(p.base_color.y, 0.001f), d);
-				absorb.z = std::pow(std::max(p.base_color.z, 0.001f), d);
-			}
-			bounce = { bounce_color.x * absorb.x, bounce_color.y * absorb.y, bounce_color.z * absorb.z };
-		} else {
-			// Weights gated by the toggles (match the skip test above): a disabled
-			// end contributes nothing, so the bounce magnitude is correct even
-			// though the single bounce ray went one way.
-			float sw = enable_reflections ? (1.0f - p.roughness) : 0.0f;
-			float dw = enable_indirect ? p.roughness : 0.0f;
-			// Cosine-weighted diffuse sampling cancels the BRDF's 1/pi and the
-			// cosine term, so a matte bounce carries the full albedo — the same
-			// fraction the direct term uses. Anything less darkens indirect light.
-			float bw = sw + dw;
-
-			// FIX: Only smooth plastics reflect pure white. Everything else uses base_color!
-			float white_blend = (1.0f - p.metallic) * (1.0f - p.roughness);
-			Vector3 bounce_tint = {
-				std::lerp(p.base_color.x, 1.0f, white_blend),
-				std::lerp(p.base_color.y, 1.0f, white_blend),
-				std::lerp(p.base_color.z, 1.0f, white_blend)
-			};
-
-			bounce = {
-				bounce_color.x * bounce_tint.x * bw,
-				bounce_color.y * bounce_tint.y * bw,
-				bounce_color.z * bounce_tint.z * bw
-			};
-		}
+		// ---- Bounce contribution: the light found, times this vertex's weight,
+		// compensated for the roulette ----
+		Vector3 bounce = {
+			bounce_color.x * weight.x * inv_p,
+			bounce_color.y * weight.y * inv_p,
+			bounce_color.z * weight.z * inv_p
+		};
 
 		// ==========================================
 		// 6. COMBINE

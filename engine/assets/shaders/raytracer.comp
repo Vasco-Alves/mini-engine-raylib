@@ -522,14 +522,6 @@ void main() {
         vec3 hit_point     = ray.origin + ray.direction * hit.t;
         vec3 shadow_origin = hit_point + hit.normal * 0.001;
 
-        // Russian Roulette
-        float survival_p = 1.0;
-        if (bounce >= 2) {
-            survival_p = clamp(max(mat.base_color.r, max(mat.base_color.g, mat.base_color.b)), 0.1, 0.95);
-            if (random_float(seed) > survival_p) break;
-        }
-        throughput /= survival_p;
-
         if (mat.transmission > 0.0) {
             // Glass — no direct lighting contribution, scatter only
             float eta   = hit.front_face ? (1.0/mat.ior) : mat.ior;
@@ -596,6 +588,22 @@ void main() {
             // A specular bounce may show emitters; a diffuse one already got them
             // via NEE. With GI off the bounce is always specular.
             allow_emissive = (mat.roughness < 0.1) || (enable_indirect == 0);
+        }
+
+        // Russian roulette (Arvo & Kirk 1990, as in PBRT and Mitsuba): the path
+        // continues with probability equal to the largest channel of its
+        // throughput and the survivors are divided by it, which keeps the estimate
+        // unbiased. Paths that can no longer add much light are cut, and the
+        // survivors keep a weight of about 1. It starts after the third bounce:
+        // cutting earlier saves time but adds more noise than it saves (measured
+        // on a Cornell box and the demo scene). It runs after this vertex's direct
+        // light, which counts either way.
+        if (bounce >= 3) {
+            float p_continue = min(max(throughput.r, max(throughput.g, throughput.b)), 1.0);
+            if (p_continue < 1.0) {
+                if (random_float(seed) >= p_continue) break;
+                throughput /= p_continue;
+            }
         }
     }
 
