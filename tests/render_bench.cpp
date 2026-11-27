@@ -20,6 +20,10 @@
 //                        of path tracing; --no-shadows drops the shadow pass
 //     --frames N         rasterizer only: time N frames after a short warm-up and
 //                        report ms/frame (default 1, a single cold frame)
+//     --seed N           salt the random streams (default 0). Renders with
+//                        different seeds are independent: render a reference with
+//                        one seed and the images you compare to it with another,
+//                        or they share their first samples and look less noisy.
 //
 // The GPU backend needs a GL 4.3 context, so the tool opens a hidden window and
 // is not registered with CTest. Time it in the Release build.
@@ -72,7 +76,7 @@ namespace {
 			"       [--backend cpu|gpu] [--exposure X] [--sky X] [--ambient X] [--no-gi]\n"
 			"       [--no-soft-shadows] [--no-reflections] [--no-refraction] [--game DIR]\n"
 			"       [--aperture X] [--focus D] [--camera X Y Z TX TY TZ [FOV]]\n"
-			"       [--rasterizer [--no-shadows] [--frames N]]\n");
+			"       [--rasterizer [--no-shadows] [--frames N]] [--seed N]\n");
 	}
 
 	double ms_since(Clock::time_point t0) {
@@ -93,6 +97,7 @@ int main(int argc, char** argv) {
 	bool gi = true, soft = true, refl = true, refr = true;
 	bool rasterizer = false, shadows = true;
 	int frames = 1;
+	unsigned int seed = 0;
 	std::string game_dir;
 
 	// The editor's default view (EditorApp::m_EditorCamera / m_EditorCameraTransform).
@@ -126,6 +131,7 @@ int main(int argc, char** argv) {
 		else if (!std::strcmp(a, "--rasterizer")) rasterizer = true;
 		else if (!std::strcmp(a, "--no-shadows")) shadows = false;
 		else if (!std::strcmp(a, "--frames")) frames = std::atoi(next());
+		else if (!std::strcmp(a, "--seed")) seed = (unsigned int)std::strtoul(next(), nullptr, 10);
 		else if (!std::strcmp(a, "--game")) game_dir = next();
 		else { usage(); return 2; }
 	}
@@ -191,6 +197,7 @@ int main(int argc, char** argv) {
 
 	me::systems::RaytracerSystem rt;
 	rt.current_backend = backend;
+	rt.seed_salt = seed;
 	if (exposure >= 0.0f) rt.exposure = exposure;
 	if (sky >= 0.0f) rt.sky_intensity = sky;
 	if (ambient >= 0.0f) rt.ambient_strength = ambient;

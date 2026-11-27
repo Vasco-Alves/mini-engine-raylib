@@ -34,6 +34,41 @@ namespace me::systems {
 				Vector3Scale(dir, cos_t));
 			return Vector3Normalize(s);
 		}
+
+		// PCG hash (same as pcg_hash in raytracer.comp). Seeds hash the frame
+		// instead of adding frame * constant: with an additive seed, pixel
+		// i + constant at sample f replays pixel i's sample f + 1, so pairs of
+		// pixels shared all but one of their random sequences.
+		uint32_t pcg_mix(uint32_t v) {
+			uint32_t state = v * 747796405u + 2891336453u;
+			uint32_t word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+			return (word >> 22u) ^ word;
+		}
+
+		// glMemoryBarrier isn't wrapped by rlgl: load it once through rlgl's loader.
+#if defined(_WIN32)
+#define ME_GL_APIENTRY __stdcall
+#else
+#define ME_GL_APIENTRY
+#endif
+		using GlMemoryBarrierFn = void (ME_GL_APIENTRY*)(unsigned int);
+		constexpr unsigned int kGlTextureFetchBarrierBit = 0x00000008;
+		constexpr unsigned int kGlShaderImageAccessBarrierBit = 0x00000020;
+		constexpr unsigned int kGlTextureUpdateBarrierBit = 0x00000100;
+
+		// Makes the compute shader's image writes visible to what reads them
+		// next: the following sample's imageLoad of the running sum, the UI
+		// sampling the output texture, and exports reading it back. Without it
+		// the order is undefined by the GL spec (it merely happens to work on
+		// some drivers).
+		void image_writes_barrier() {
+			static const GlMemoryBarrierFn barrier = []() {
+				auto fn = reinterpret_cast<GlMemoryBarrierFn>(rlGetProcAddress("glMemoryBarrier"));
+				if (!fn) me::logger::warn("glMemoryBarrier unavailable: GPU samples may read stale data");
+				return fn;
+			}();
+			if (barrier) barrier(kGlShaderImageAccessBarrierBit | kGlTextureFetchBarrierBit | kGlTextureUpdateBarrierBit);
+		}
 	}
 
 	RaytracerSystem::RaytracerSystem() {
@@ -130,8 +165,12 @@ namespace me::systems {
 			m_AccumTextureId = 0;
 		}
 
-		if (m_ComputeShaderProgram != 0)
+		// Zeroed so the destructor's on_stop() doesn't delete it a second time
+		// (by then the id may name another program, or the context be gone).
+		if (m_ComputeShaderProgram != 0) {
 			rlUnloadShaderProgram(m_ComputeShaderProgram);
+			m_ComputeShaderProgram = 0;
+		}
 
 		// Delete SSBOs from VRAM
 		if (m_ssboNodes != 0) rlUnloadShaderBuffer(m_ssboNodes);
@@ -278,6 +317,7 @@ namespace me::systems {
 		if (m_BVH.empty()) {
 			m_BVH.build(registry);
 			flatten_scene(registry);
+			upload_to_gpu();
 		}
 
 		// Pin the registry as const for this frame — the trace loop is read-only.
@@ -318,12 +358,13 @@ namespace me::systems {
 		} else {
 			std::vector<int> rows(m_Height);
 			std::iota(rows.begin(), rows.end(), 0);
+			const uint32_t frame_hash = pcg_mix(static_cast<uint32_t>(m_TotalFramesRendered) + seed_salt * 1000003u);
 
 			std::for_each(std::execution::par_unseq, rows.begin(), rows.end(), [&](int y) {
 				for (int x = 0; x < m_Width; ++x) {
 					int index = y * m_Width + x;
 
-					uint32_t seed = static_cast<uint32_t>(y * m_Width + x) + m_TotalFramesRendered * 719393u;
+					uint32_t seed = static_cast<uint32_t>(y * m_Width + x) ^ frame_hash;
 
 					// Generate the QMC anti-aliased camera ray.
 					// m_FrameCount drives the Halton sequence (starts at 1, never 0,
@@ -554,21 +595,22 @@ namespace me::systems {
 				std::pow(l.color.b / 255.0f, 2.2f)
 			};
 
-			Vector3 to_l = Vector3Subtract(lt->position, shadow_origin);
+			const Vector3 light_pos = lt->world_position(); // a child light follows its parent
+			Vector3 to_l = Vector3Subtract(light_pos, shadow_origin);
 			float   center_dist = Vector3Length(to_l);
 			if (center_dist < 1e-4f) continue;
 			Vector3 ldir_c = Vector3Scale(to_l, 1.0f / center_dist);
 
 			// Soft: jitter the sample over the light's disk. Hard: aim at the
 			// center (deterministic → noise-free, crisp shadow edge).
-			Vector3 sample_pos = lt->position;
+			Vector3 sample_pos = light_pos;
 			if (enable_soft_shadows) {
 				Vector3 a = (std::abs(ldir_c.x) > 0.9f) ? Vector3{ 0.0f, 1.0f, 0.0f } : Vector3{ 1.0f, 0.0f, 0.0f };
 				Vector3 u = Vector3Normalize(Vector3CrossProduct(ldir_c, a));
 				Vector3 vv = Vector3CrossProduct(ldir_c, u);
 				float   rr = l.radius * std::sqrt(random_float(seed));
 				float   phi = 2.0f * PI * random_float(seed);
-				sample_pos = Vector3Add(lt->position,
+				sample_pos = Vector3Add(light_pos,
 					Vector3Add(Vector3Scale(u, std::cos(phi) * rr), Vector3Scale(vv, std::sin(phi) * rr)));
 			}
 
@@ -950,7 +992,9 @@ namespace me::systems {
 					em.position = box.centroid();
 
 					if (shape && shape->type == me::components::Shape3DComponent::Sphere) {
-						em.radius = t->scale.x; // exact sphere radius (engine convention)
+						// Exact radius from the world box (the sphere's own scale would
+						// miss a parent's); for an ellipsoid, its largest semi-axis.
+						em.radius = 0.5f * std::max({ box.max.x - box.min.x, box.max.y - box.min.y, box.max.z - box.min.z });
 					} else {
 						// Cube / Model: bounding-sphere radius = half the AABB diagonal.
 						Vector3 d = Vector3Subtract(box.max, box.min);
@@ -1021,7 +1065,7 @@ namespace me::systems {
 			auto* lt = registry.try_get_component<me::components::TransformComponent>(e);
 			if (!lt) continue;
 			me::render::gpu::GPUPointLight gl{};
-			gl.position = lt->position;
+			gl.position = lt->world_position(); // a child light follows its parent
 			gl.radius = l.radius;
 			gl.color = { std::pow(l.color.r / 255.0f, 2.2f), std::pow(l.color.g / 255.0f, 2.2f), std::pow(l.color.b / 255.0f, 2.2f) };
 			gl.intensity = l.intensity;
@@ -1114,7 +1158,9 @@ namespace me::systems {
 		rlSetUniform(m_Loc.cam_right, &right, RL_SHADER_UNIFORM_VEC3, 1);
 		rlSetUniform(m_Loc.cam_fov_scale, &fov_scale, RL_SHADER_UNIFORM_FLOAT, 1);
 		rlSetUniform(m_Loc.frame_count, &m_FrameCount, RL_SHADER_UNIFORM_UINT, 1);
-		rlSetUniform(m_Loc.total_frames, &m_TotalFramesRendered, RL_SHADER_UNIFORM_UINT, 1);
+		// The shader hashes this into each pixel's seed; the salt shifts the streams.
+		const uint32_t seed_frame = m_TotalFramesRendered + seed_salt * 1000003u;
+		rlSetUniform(m_Loc.total_frames, &seed_frame, RL_SHADER_UNIFORM_UINT, 1);
 		rlSetUniform(m_Loc.max_bounces, &max_b, RL_SHADER_UNIFORM_INT, 1);
 
 		// 2. Bind SSBOs (binding numbers must match the shader)
@@ -1180,6 +1226,7 @@ namespace me::systems {
 			rlSetUniform(m_Loc.row_offset, &y, RL_SHADER_UNIFORM_INT, 1);
 			rlComputeShaderDispatch(group_x, (unsigned int)std::ceil(rows / 8.0f), 1);
 		}
+		image_writes_barrier();
 
 		rlDisableShader();
 	}

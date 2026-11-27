@@ -366,7 +366,7 @@ namespace me::render {
 				(void)e;
 				if (active_lights >= MAX_LIGHTS) break;
 				{
-					Vector3 pos = { t.position.x, t.position.y, t.position.z };
+					Vector3 pos = t.world_position(); // a child light follows its parent
 					Vector3 col = { l.color.r / 255.0f, l.color.g / 255.0f, l.color.b / 255.0f };
 					SetShaderValue(s_LightingShader, s_LightPosLoc[active_lights], &pos, SHADER_UNIFORM_VEC3);
 					SetShaderValue(s_LightingShader, s_LightColorLoc[active_lights], &col, SHADER_UNIFORM_VEC3);

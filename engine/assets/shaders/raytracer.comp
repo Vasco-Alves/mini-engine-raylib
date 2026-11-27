@@ -465,7 +465,13 @@ void main() {
     ivec2 dims = imageSize(img_output);
     if (pixel_coords.x >= dims.x || pixel_coords.y >= dims.y) return;
 
-    uint seed = uint(pixel_coords.y * dims.x + pixel_coords.x) + total_frames * 719393u;
+    // Per-pixel, per-sample seed. The frame is hashed rather than added as
+    // frame * constant: an additive seed made pixel i + constant at sample f
+    // replay pixel i's sample f + 1, so pairs of pixels shared all but one of
+    // their random sequences.
+    uint frame_hash = total_frames;
+    pcg_hash(frame_hash);
+    uint seed = uint(pixel_coords.y * dims.x + pixel_coords.x) ^ frame_hash;
 
     float jitter_x = halton(frame_count, 2u) - 0.5;
     float jitter_y = halton(frame_count, 3u) - 0.5;

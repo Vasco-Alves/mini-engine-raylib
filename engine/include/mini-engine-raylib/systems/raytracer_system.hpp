@@ -79,6 +79,13 @@ namespace me::systems {
 		// between "retro dithered look" and "broken TV".
 		bool lock_noise_pattern = true;
 
+		// Salt for the random streams. Renders with different salts are
+		// statistically independent; with the same salt they reuse the same
+		// random numbers sample for sample. Measurements need that independence:
+		// an image compared against a reference that shares its first samples
+		// looks less noisy than it is (render_bench --seed).
+		uint32_t seed_salt = 0;
+
 		// --- Lighting/Math Settings ---
 		int max_bounces = 3;
 

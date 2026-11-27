@@ -251,32 +251,39 @@ namespace me::raytracing {
 			return box;
 		}
 
-		// Sphere: centre ± radius on every axis
-		inline AABB aabb_from_sphere(const Vector3& centre, float radius) {
+		// Sphere: the unit sphere through the WORLD matrix, as both backends
+		// intersect it (an ellipsoid under uneven scale; a child follows its
+		// parent). The box half-extent on each axis is the length of that row of
+		// the matrix's linear part.
+		inline AABB aabb_from_sphere(const Matrix& m) {
+			const Vector3 r = {
+				std::sqrt(m.m0 * m.m0 + m.m4 * m.m4 + m.m8 * m.m8),
+				std::sqrt(m.m1 * m.m1 + m.m5 * m.m5 + m.m9 * m.m9),
+				std::sqrt(m.m2 * m.m2 + m.m6 * m.m6 + m.m10 * m.m10)
+			};
 			return AABB{
-				{ centre.x - radius, centre.y - radius, centre.z - radius },
-				{ centre.x + radius, centre.y + radius, centre.z + radius }
+				{ m.m12 - r.x, m.m13 - r.y, m.m14 - r.z },
+				{ m.m12 + r.x, m.m13 + r.y, m.m14 + r.z }
 			};
 		}
 
-		// Plane: a large finite slab so SAH cost doesn't blow up.
-		// The slab is thin in the normal direction and huge in the tangent directions.
-		inline AABB aabb_from_plane(const Vector3& centre, const Quaternion& rot) {
+		// Plane: a large finite slab so SAH cost doesn't blow up. The slab is
+		// thin in the normal direction and huge in the tangent directions, which
+		// are the entity's local x and z axes through its WORLD matrix.
+		inline AABB aabb_from_plane(const Matrix& m) {
 			constexpr float HALF_EXTENT = 1000.0f;
 			constexpr float THICKNESS = 0.01f;
 
-			constexpr Vector3 corners[4] = {
-				{-HALF_EXTENT, 0.0f, -HALF_EXTENT},
-				{ HALF_EXTENT, 0.0f, -HALF_EXTENT},
-				{-HALF_EXTENT, 0.0f,  HALF_EXTENT},
-				{ HALF_EXTENT, 0.0f,  HALF_EXTENT}
-			};
+			const Vector3 centre = { m.m12, m.m13, m.m14 };
+			const Vector3 ax = Vector3Scale(Vector3Normalize({ m.m0, m.m1, m.m2 }), HALF_EXTENT);
+			const Vector3 az = Vector3Scale(Vector3Normalize({ m.m8, m.m9, m.m10 }), HALF_EXTENT);
 			AABB box;
-			for (auto& c : corners) {
-				Vector3 w = Vector3RotateByQuaternion(c, rot);
-				box.grow(Vector3{ w.x + centre.x, w.y + centre.y, w.z + centre.z });
+			for (float sx : { -1.0f, 1.0f }) {
+				for (float sz : { -1.0f, 1.0f }) {
+					box.grow(Vector3Add(centre, Vector3Add(Vector3Scale(ax, sx), Vector3Scale(az, sz))));
+				}
 			}
-			Vector3 n = Vector3RotateByQuaternion({ 0,1,0 }, rot);
+			Vector3 n = Vector3Normalize(Vector3CrossProduct(az, ax));
 			box.min.x -= std::abs(n.x) * THICKNESS;  box.max.x += std::abs(n.x) * THICKNESS;
 			box.min.y -= std::abs(n.y) * THICKNESS;  box.max.y += std::abs(n.y) * THICKNESS;
 			box.min.z -= std::abs(n.z) * THICKNESS;  box.max.z += std::abs(n.z) * THICKNESS;
@@ -308,8 +315,8 @@ namespace me::raytracing {
 			const me::components::Shape3DComponent& s) {
 			switch (s.type) {
 			case me::components::Shape3DComponent::Cube:   return aabb_from_cube(t.model_matrix);
-			case me::components::Shape3DComponent::Sphere: return aabb_from_sphere(t.position, t.scale.x);
-			case me::components::Shape3DComponent::Plane:  return aabb_from_plane(t.position, t.rotation_quat);
+			case me::components::Shape3DComponent::Sphere: return aabb_from_sphere(t.model_matrix);
+			case me::components::Shape3DComponent::Plane:  return aabb_from_plane(t.model_matrix);
 			}
 			return {};
 		}
@@ -568,16 +575,57 @@ namespace me::raytracing {
 				// --- IT'S A PRIMITIVE SHAPE ---
 				switch (shape->type) {
 				case me::components::Shape3DComponent::Sphere: {
-					if (intersect_sphere(origin, dir, t->position, t->scale.x, t_hit)) {
+					// The unit sphere through the WORLD matrix, as on the GPU, so a
+					// child sphere follows its parent. Uniform scale (the usual case)
+					// is a plain world-space sphere; uneven scale makes an ellipsoid,
+					// intersected in local space.
+					const Matrix& m = t->model_matrix;
+					const Vector3 c0 = { m.m0, m.m1, m.m2 }, c1 = { m.m4, m.m5, m.m6 }, c2 = { m.m8, m.m9, m.m10 };
+					const float s0 = Vector3DotProduct(c0, c0);
+					const float tol = 1e-5f * s0;
+					const bool uniform = std::abs(s0 - Vector3DotProduct(c1, c1)) <= tol &&
+						std::abs(s0 - Vector3DotProduct(c2, c2)) <= tol &&
+						std::abs(Vector3DotProduct(c0, c1)) + std::abs(Vector3DotProduct(c0, c2)) +
+						std::abs(Vector3DotProduct(c1, c2)) <= tol;
+					const Vector3 centre = { m.m12, m.m13, m.m14 };
+					if (uniform) {
+						if (!intersect_sphere(origin, dir, centre, std::sqrt(s0), t_hit)) return std::nullopt;
 						if (t_hit >= max_dist) return std::nullopt;
 						Vector3 hp = Vector3Add(origin, Vector3Scale(dir, t_hit));
-						normal = Vector3Normalize(Vector3Subtract(hp, t->position));
-					} else return std::nullopt;
+						normal = Vector3Normalize(Vector3Subtract(hp, centre));
+					} else {
+						const Matrix inv = MatrixInvert(m);
+						const Vector3 lo = Vector3Transform(origin, inv);
+						Vector3 ld = Vector3Subtract(Vector3Transform(Vector3Add(origin, dir), inv), lo);
+						const float scale = Vector3Length(ld); // a world distance d spans d*scale locally
+						if (scale <= 0.0f) return std::nullopt;
+						ld = Vector3Scale(ld, 1.0f / scale);
+						const float b = 2.0f * Vector3DotProduct(lo, ld);
+						const float c = Vector3DotProduct(lo, lo) - 1.0f;
+						const float disc = b * b - 4.0f * c;
+						if (disc < 0.0f) return std::nullopt;
+						const float sq = std::sqrt(disc);
+						float tl = (-b - sq) * 0.5f;
+						if (tl < 0.001f) tl = (-b + sq) * 0.5f;
+						if (tl < 0.001f) return std::nullopt;
+						t_hit = tl / scale;
+						if (t_hit >= max_dist) return std::nullopt;
+						// Normal: the local hit point through the inverse transpose.
+						const Vector3 lh = Vector3Add(lo, Vector3Scale(ld, tl));
+						normal = Vector3Normalize({
+							inv.m0 * lh.x + inv.m1 * lh.y + inv.m2 * lh.z,
+							inv.m4 * lh.x + inv.m5 * lh.y + inv.m6 * lh.z,
+							inv.m8 * lh.x + inv.m9 * lh.y + inv.m10 * lh.z });
+					}
 					break;
 				}
 				case me::components::Shape3DComponent::Plane: {
-					Vector3 pn = Vector3RotateByQuaternion({ 0,1,0 }, t->rotation_quat);
-					if (intersect_plane(origin, dir, t->position, pn, t_hit)) {
+					// The world plane through the entity's world origin, spanned by its
+					// local x and z axes (a child plane follows its parent).
+					const Matrix& m = t->model_matrix;
+					const Vector3 pc = { m.m12, m.m13, m.m14 };
+					Vector3 pn = Vector3Normalize(Vector3CrossProduct({ m.m8, m.m9, m.m10 }, { m.m0, m.m1, m.m2 }));
+					if (intersect_plane(origin, dir, pc, pn, t_hit)) {
 						if (t_hit >= max_dist) return std::nullopt;
 						normal = Vector3DotProduct(pn, dir) < 0.0f ? pn : Vector3Scale(pn, -1.0f);
 					} else return std::nullopt;
