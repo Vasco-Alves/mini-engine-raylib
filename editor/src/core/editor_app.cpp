@@ -1917,7 +1917,7 @@ namespace editor {
 			struct PresetButton { const char* label; Preset preset; const char* tip; };
 			static const PresetButton presets[] = {
 				{ "Full", Preset::Full, "Everything on: GI, soft shadows, reflections, glass.\nReference quality - needs accumulation to converge." },
-				{ "Lite", Preset::Lite, "No GI, hard shadows; keeps mirrors and sharp glass.\nNoise-free at 1 sample, still looks ray-traced." },
+				{ "Lite", Preset::Lite, "No GI, hard shadows; keeps reflections and glass.\nOpaque surfaces are noise-free at 1 sample; glass stays a little grainy." },
 				{ "Flat", Preset::Flat, "Direct light and hard shadows only. Fastest, flattest, zero noise.\nBest for a simple game that just wants crisp lit shapes." },
 			};
 			const float label_w = 70.0f;

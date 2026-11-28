@@ -36,7 +36,7 @@ Switching is one click on the toolbar; the viewport frame, toolbar badge and win
 
 ### Render side
 
-- **Path tracer** (CPU and GPU compute backends with matching features): next-event estimation, soft shadows from area lights, inverse-square falloff, glass with Fresnel + Beer–Lambert tinting (with per-material tint strength), depth of field with click-to-focus, exposure, firefly clamping, art-directable sky, ACES tonemapping, progressive accumulation.
+- **Path tracer** (CPU and GPU compute backends with matching features): a GGX microfacet BRDF (metallic-roughness) sampled through its visible normals, next-event estimation, soft shadows from area lights, inverse-square falloff, glass with Fresnel + Beer–Lambert tinting (with per-material tint strength), depth of field with click-to-focus, exposure, firefly clamping, art-directable sky, ACES tonemapping, progressive accumulation.
 - **RT Play** — flip the toolbar's "RT" toggle and Play mode renders through the path tracer in real time, built for retro/pixelated games: low internal resolution buys the per-frame samples, and a locked noise pattern turns residual grain into stable dithering. Export Game can ship the same renderer (`Raytraced renderer` checkbox).
 - **Feature toggles + quality presets** (Full / Lite / Flat) — turn off the *stochastic* features (indirect GI, soft shadows) and the image is noise-free at one sample per pixel, mirrors and sharp glass still intact, running at full framerate. The Flat preset (direct light + hard shadows) is a crisp, zero-noise renderer ideal for a simple game; presets and toggles ship with raytraced exports.
 - **Watchdog-safe GPU dispatch** — large frames render in row bands so heavy exports can't trigger an OS driver reset.
@@ -103,7 +103,7 @@ Presets use the Ninja generator. The editor builds as **`MiniEngine`** (plus the
 
 ### Tests
 
-Four headless tests — scene serialization round-trip, animation evaluation, the gameplay Lua API and physics events — are registered with CTest. After building a preset, run them with the matching test preset:
+Five headless tests — scene serialization round-trip, animation evaluation, the gameplay Lua API, physics events and the path tracer's GGX BRDF — are registered with CTest. After building a preset, run them with the matching test preset:
 
 ```bash
 ctest --preset x64-debug

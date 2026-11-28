@@ -560,9 +560,17 @@ namespace me::systems {
 		return trans;
 	}
 
-	Vector3 RaytracerSystem::direct_light(const me::raytracing::HitPayload& p, const Vector3& shadow_origin, uint32_t& seed) {
+	Vector3 RaytracerSystem::direct_light(const me::raytracing::Shading& s, const Vector3& shadow_origin, uint32_t& seed) {
 		using namespace me::raytracing;
 		Vector3 direct = { 0.0f, 0.0f, 0.0f };
+
+		// Each light sample is weighted by the BRDF toward the viewer. Point and
+		// directional lights, which no bounce ray can hit, are reflected through
+		// a specular lobe at least SHARP_ALPHA wide; emitters skip a sharp lobe,
+		// whose reflection of them comes from the bounce ray instead. A sample the
+		// BRDF doesn't reflect costs no shadow ray.
+		const float light_alpha = std::max(s.alpha, SHARP_ALPHA);
+		const float emitter_alpha = s.sharp ? 0.0f : s.alpha;
 
 		// The lights come from the same flattened lists the GPU reads (world
 		// position, linear colour, direction toward the light), built with the
@@ -593,28 +601,35 @@ namespace me::systems {
 			Vector3 lvec = Vector3Subtract(sample_pos, shadow_origin);
 			float   ldist = Vector3Length(lvec);
 			Vector3 ldir = Vector3Scale(lvec, 1.0f / ldist);
-			float   ndotl = std::max(0.0f, Vector3DotProduct(p.normal, ldir));
+			float   ndotl = std::max(0.0f, Vector3DotProduct(s.n, ldir));
 			if (ndotl <= 0.0f) continue;
+			const Vector3 f = brdf_eval(s, ldir, light_alpha);
+			if (f.x + f.y + f.z <= 0.0f) continue;
 
 			Vector3 vis = shadow_transmittance(shadow_origin, ldir, ldist);
 			float   falloff = 1.0f / std::max(ldist * ldist, 1e-4f);
-			float   w = ndotl * l.intensity * falloff;
-			direct.x += vis.x * lcolor.x * w;
-			direct.y += vis.y * lcolor.y * w;
-			direct.z += vis.z * lcolor.z * w;
+			// The light's intensity is its irradiance at unit distance times pi:
+			// a white Lambert surface facing it at that distance shows it as is.
+			float   w = ndotl * l.intensity * falloff * PI;
+			direct.x += vis.x * lcolor.x * f.x * w;
+			direct.y += vis.y * lcolor.y * f.y * w;
+			direct.z += vis.z * lcolor.z * f.z * w;
 		}
 
 		// ---- Directional lights: cone-sample within `angular_radius` for soft shadows ----
 		for (const auto& dl : m_GPUDirLights) {
 			const Vector3& lcolor = dl.color;
 			Vector3 ldir = enable_soft_shadows ? sample_cone(dl.direction, dl.cos_angular, seed) : dl.direction;
-			float   ndotl = std::max(0.0f, Vector3DotProduct(p.normal, ldir));
+			float   ndotl = std::max(0.0f, Vector3DotProduct(s.n, ldir));
 			if (ndotl <= 0.0f) continue;
+			const Vector3 f = brdf_eval(s, ldir, light_alpha);
+			if (f.x + f.y + f.z <= 0.0f) continue;
 
 			Vector3 vis = shadow_transmittance(shadow_origin, ldir, FLT_MAX);
-			direct.x += vis.x * lcolor.x * (ndotl * dl.intensity);
-			direct.y += vis.y * lcolor.y * (ndotl * dl.intensity);
-			direct.z += vis.z * lcolor.z * (ndotl * dl.intensity);
+			const float w = ndotl * dl.intensity * PI;
+			direct.x += vis.x * lcolor.x * f.x * w;
+			direct.y += vis.y * lcolor.y * f.y * w;
+			direct.z += vis.z * lcolor.z * f.z * w;
 		}
 
 		// ---- Emissive area lights (Next Event Estimation) ----
@@ -623,7 +638,6 @@ namespace me::systems {
 		// glowing objects WITHOUT adding any noise — it converges instantly like
 		// the point/directional lights do. The solid angle of the emitter's
 		// bounding sphere drives a physically-plausible size/distance falloff.
-		constexpr float INV_PI = 0.31830988618f;
 		for (const auto& em : m_GPUEmitters) {
 			Vector3 lvec = Vector3Subtract(em.position, shadow_origin);
 			float   dist = Vector3Length(lvec);
@@ -638,8 +652,10 @@ namespace me::systems {
 			// Soft: aim at a random point inside the emitter's cone so the penumbra
 			// softens as samples accumulate. Hard: aim at the center (no noise).
 			Vector3 ldir = enable_soft_shadows ? sample_cone(ldir_c, cos_max, seed) : ldir_c;
-			float   ndotl = std::max(0.0f, Vector3DotProduct(p.normal, ldir));
+			float   ndotl = std::max(0.0f, Vector3DotProduct(s.n, ldir));
 			if (ndotl <= 0.0f) continue;
+			const Vector3 f = brdf_eval(s, ldir, emitter_alpha);
+			if (f.x + f.y + f.z <= 0.0f) continue;
 
 			// Stop the shadow ray just before the emitter's near surface so it
 			// doesn't register as an occluder of itself.
@@ -647,10 +663,11 @@ namespace me::systems {
 			Vector3 vis = { 1.0f, 1.0f, 1.0f };
 			if (shadow_max > 0.001f) vis = shadow_transmittance(shadow_origin, ldir, shadow_max);
 
-			float w = ndotl * omega * INV_PI;
-			direct.x += vis.x * em.emission.x * w;
-			direct.y += vis.y * em.emission.y * w;
-			direct.z += vis.z * em.emission.z * w;
+			// Radiance times the cone's solid angle: the cone sample's 1 / pdf.
+			float w = ndotl * omega;
+			direct.x += vis.x * em.emission.x * f.x * w;
+			direct.y += vis.y * em.emission.y * f.y * w;
+			direct.z += vis.z * em.emission.z * f.z * w;
 		}
 		return direct;
 	}
@@ -696,84 +713,6 @@ namespace me::systems {
 		if ((p.emission.x + p.emission.y + p.emission.z) > 0.0f)
 			return allow_emissive ? p.emission : Vector3{ 0.0f, 0.0f, 0.0f };
 
-		// ==========================================
-		// 3. DIRECT LIGHTING (Point + Directional + Emissive)
-		// ==========================================
-		// Direct light is purely diffuse: metals and perfect mirrors have no
-		// diffuse part, so for them the light loops and their shadow rays are
-		// skipped outright (as on the GPU).
-		const float diffuse_w = p.roughness * (1.0f - p.metallic);
-		Vector3 direct = { 0.0f, 0.0f, 0.0f };
-		if (diffuse_w > 0.0f) {
-			direct = direct_light(p, shadow_origin, seed);
-			direct.x *= diffuse_w;
-			direct.y *= diffuse_w;
-			direct.z *= diffuse_w;
-		}
-
-		// ==========================================
-		// 4. AMBIENT (sky-derived, art-directable)
-		// ==========================================
-		Vector3 sky_amb = sky_color(p.normal);
-		Vector3 ambient = {
-			sky_amb.x * ambient_strength * p.roughness,
-			sky_amb.y * ambient_strength * p.roughness,
-			sky_amb.z * ambient_strength * p.roughness
-		};
-
-		// ==========================================
-		// 5. BOUNCE (GI + Reflections + Refractions)
-		// ==========================================
-		// Opaque scatter weights, gated by the feature toggles: specular strength
-		// rises as roughness falls (mirrors), diffuse (GI) strength rises with
-		// roughness (matte). A surface whose behaviour is disabled contributes no
-		// bounce — so a matte surface with GI off stays matte (it does NOT become
-		// a mirror), a mirror with reflections off stops reflecting, and Flat mode
-		// skips all opaque bounces. Direct + ambient still show.
-		if (p.transmission <= 0.0f) {
-			float spec_w = enable_reflections ? (1.0f - p.roughness) : 0.0f;
-			float diff_w = enable_indirect ? p.roughness : 0.0f;
-			if (spec_w + diff_w <= 1e-4f) {
-				return Vector3{
-					p.base_color.x * (direct.x + ambient.x),
-					p.base_color.y * (direct.y + ambient.y),
-					p.base_color.z * (direct.z + ambient.z)
-				};
-			}
-		}
-
-		// ---- Continuation weight: what the light the bounce ray finds is
-		// multiplied by at this vertex. It doesn't depend on the sampled
-		// direction, so the roulette below can use it before sampling.
-		Vector3 weight = { 1.0f, 1.0f, 1.0f };
-		if (p.transmission > 0.0f) {
-			// Beer–Lambert: tint accrues only while traveling INSIDE the glass (a
-			// back-face hit means the segment just crossed was interior), so thick
-			// tinted glass looks denser than thin. Entry hits add no tint — their
-			// energy split is already handled by the Fresnel reflect/refract below.
-			if (!p.front_face) {
-				float d = p.hit_distance * p.tint_strength;
-				weight.x = std::pow(std::max(p.base_color.x, 0.001f), d);
-				weight.y = std::pow(std::max(p.base_color.y, 0.001f), d);
-				weight.z = std::pow(std::max(p.base_color.z, 0.001f), d);
-			}
-		} else {
-			// Weights gated by the toggles (match the skip test above): a disabled
-			// end contributes nothing, so the bounce magnitude is correct even
-			// though the single bounce ray goes one way. Cosine-weighted diffuse
-			// sampling cancels the BRDF's 1/pi and the cosine term, so a matte
-			// bounce carries the full albedo — the same fraction the direct term
-			// uses. Anything less darkens indirect light.
-			float sw = enable_reflections ? (1.0f - p.roughness) : 0.0f;
-			float dw = enable_indirect ? p.roughness : 0.0f;
-			float bw = sw + dw;
-			// Only smooth plastics reflect pure white; everything else uses base_color.
-			float white_blend = (1.0f - p.metallic) * (1.0f - p.roughness);
-			weight.x = std::lerp(p.base_color.x, 1.0f, white_blend) * bw;
-			weight.y = std::lerp(p.base_color.y, 1.0f, white_blend) * bw;
-			weight.z = std::lerp(p.base_color.z, 1.0f, white_blend) * bw;
-		}
-
 		// --- RUSSIAN ROULETTE (Arvo & Kirk 1990, as in PBRT and Mitsuba) ---
 		// The path continues with probability equal to the largest channel of its
 		// throughput (the weight the light found further along would carry) and
@@ -781,34 +720,33 @@ namespace me::systems {
 		// Paths that can no longer add much light are cut, and the survivors keep
 		// a weight of about 1. It starts after the third bounce, as in the GPU
 		// loop: cutting earlier saves time but adds more noise than it saves.
-		// This vertex's direct light counts either way.
-		Vector3 next_throughput = { throughput.x * weight.x, throughput.y * weight.y, throughput.z * weight.z };
-		float survival_p = 1.0f;
-		if (depth >= 3) {
-			float p_continue = std::min(1.0f, std::max({ next_throughput.x, next_throughput.y, next_throughput.z }));
-			if (p_continue < 1.0f) {
-				if (random_float(seed) >= p_continue) {
-					return Vector3{
-						p.base_color.x * (direct.x + ambient.x),
-						p.base_color.y * (direct.y + ambient.y),
-						p.base_color.z * (direct.z + ambient.z)
-					};
-				}
-				survival_p = p_continue;
-			}
-		}
+		// This vertex's own light counts either way. Not with GI off: the paths
+		// left are short mirror and glass chains, and the Lite preset is meant
+		// to be noise-free.
+		// Returns the factor that compensates the survivors, or 0 to stop.
+		const auto roulette = [&](const Vector3& next_throughput) {
+			if (depth < 3 || !enable_indirect) return 1.0f;
+			const float p_continue = std::min(1.0f, std::max({ next_throughput.x, next_throughput.y, next_throughput.z }));
+			if (p_continue >= 1.0f) return 1.0f;
+			return random_float(seed) < p_continue ? 1.0f / p_continue : 0.0f;
+		};
 
-		Vector3 bounce_dir;
-		Vector3 bounce_origin;
-
-		// Whether the NEXT hit is allowed to add emitter surface radiance.
-		// Glass/mirror-like bounces keep it true (you should see emitters through
-		// and reflected in them); diffuse bounces set it false below so NEE owns
-		// the direct emitter lighting and we don't double-count.
-		bool next_allow_emissive = true;
-
+		// ==========================================
+		// 3. GLASS: Fresnel reflection or refraction, no direct light
+		// ==========================================
 		if (p.transmission > 0.0f) {
-			// ---- Glass / Refraction path ----
+			// Beer–Lambert: tint accrues only while traveling INSIDE the glass (a
+			// back-face hit means the segment just crossed was interior), so thick
+			// tinted glass looks denser than thin. Entry hits add no tint — their
+			// energy split is handled by the Fresnel reflect/refract below.
+			Vector3 weight = { 1.0f, 1.0f, 1.0f };
+			if (!p.front_face) {
+				float d = p.hit_distance * p.tint_strength;
+				weight.x = std::pow(std::max(p.base_color.x, 0.001f), d);
+				weight.y = std::pow(std::max(p.base_color.y, 0.001f), d);
+				weight.z = std::pow(std::max(p.base_color.z, 0.001f), d);
+			}
+
 			float refraction_ratio = p.front_face ? (1.0f / p.ior) : p.ior;
 
 			Vector3 unit_dir = Vector3Normalize(ray.direction);
@@ -817,6 +755,7 @@ namespace me::systems {
 
 			bool cannot_refract = refraction_ratio * sin_theta > 1.0f;
 
+			Vector3 bounce_dir;
 			if (cannot_refract || reflectance(cos_theta, refraction_ratio) > random_float(seed)) {
 				bounce_dir = Vector3Normalize(Vector3Reflect(unit_dir, p.normal));
 			} else {
@@ -828,62 +767,74 @@ namespace me::systems {
 					bounce_dir, Vector3Scale(random_unit_vector(seed), p.roughness)));
 			}
 
-			if (Vector3DotProduct(bounce_dir, p.normal) < 0.0f)
-				bounce_origin = Vector3Subtract(p.hit_point, Vector3Scale(p.normal, 0.001f));
-			else
-				bounce_origin = Vector3Add(p.hit_point, Vector3Scale(p.normal, 0.001f));
+			const Vector3 bounce_origin = Vector3DotProduct(bounce_dir, p.normal) < 0.0f
+				? Vector3Subtract(p.hit_point, Vector3Scale(p.normal, 0.001f))
+				: Vector3Add(p.hit_point, Vector3Scale(p.normal, 0.001f));
 
-		} else {
-			// ---- Opaque / Solid path ----
-			// Reflection (specular) and GI (diffuse) are the two ends of one bounce
-			// ray, blended by roughness. The direction is chosen by which feature
-			// is enabled, so each stays correct on its own: with GI off the bounce
-			// is a pure (deterministic) reflection — a matte surface just won't
-			// bounce at all (its weight is zero, handled above) rather than turning
-			// into a mirror.
-			Vector3 reflect_dir = Vector3Normalize(Vector3Reflect(ray.direction, p.normal));
-			Vector3 diffuse_dir = enable_indirect
-				? Vector3Normalize(Vector3Add(p.normal, random_unit_vector(seed)))
-				: reflect_dir;
+			const Vector3 next_throughput = { throughput.x * weight.x, throughput.y * weight.y, throughput.z * weight.z };
+			const float survival = roulette(next_throughput);
+			if (survival == 0.0f) return { 0.0f, 0.0f, 0.0f };
 
-			if (enable_reflections && enable_indirect)
-				bounce_dir = Vector3Normalize(Vector3Lerp(reflect_dir, diffuse_dir, p.roughness));
-			else if (enable_indirect)
-				bounce_dir = diffuse_dir;   // reflections off → pure diffuse GI
-			else
-				bounce_dir = reflect_dir;   // GI off → pure mirror (no noise)
-
-			if (Vector3DotProduct(bounce_dir, p.normal) < 0.0f)
-				bounce_dir = enable_indirect ? diffuse_dir : reflect_dir;
-
-			bounce_origin = Vector3Add(p.hit_point, Vector3Scale(p.normal, 0.001f));
-
-			// A specular bounce may show emitters; a diffuse one already got them
-			// via NEE. With GI off the bounce is always specular.
-			next_allow_emissive = (p.roughness < 0.1f) || !enable_indirect;
+			// Glass is specular: emitters seen through it or reflected in it count.
+			Vector3 found = trace_ray({ bounce_origin, bounce_dir }, depth + 1, seed, true,
+				Vector3Scale(next_throughput, survival));
+			return { found.x * weight.x * survival, found.y * weight.y * survival, found.z * weight.z * survival };
 		}
 
-		// The path weight carried on includes the roulette's compensation, as in
-		// the GPU loop, so deeper rolls see the same throughput there and here.
-		const float inv_p = 1.0f / survival_p;
-		Vector3 bounce_color = trace_ray({ bounce_origin, bounce_dir }, depth + 1, seed, next_allow_emissive,
-			Vector3Scale(next_throughput, inv_p));
+		// ==========================================
+		// 4. OPAQUE: GGX metallic-roughness BRDF
+		// ==========================================
+		const Shading s = make_shading(p.normal, Vector3Scale(Vector3Normalize(ray.direction), -1.0f),
+			p.base_color, p.roughness, p.metallic);
 
-		// ---- Bounce contribution: the light found, times this vertex's weight,
-		// compensated for the roulette ----
-		Vector3 bounce = {
-			bounce_color.x * weight.x * inv_p,
-			bounce_color.y * weight.y * inv_p,
-			bounce_color.z * weight.z * inv_p
-		};
+		// Direct light, through the BRDF.
+		Vector3 local = direct_light(s, shadow_origin, seed);
+
+		// Ambient fill (sky-derived, art-directable) on the diffuse part.
+		Vector3 sky_amb = sky_color(p.normal);
+		local.x += sky_amb.x * ambient_strength * s.diffuse.x;
+		local.y += sky_amb.y * ambient_strength * s.diffuse.y;
+		local.z += sky_amb.z * ambient_strength * s.diffuse.z;
+
+		// ==========================================
+		// 5. BOUNCE (GI + reflections), gated by the feature toggles
+		// ==========================================
+		// Both on: a direction drawn from the BRDF, the specular lobe through
+		// GGX's visible normals or the diffuse one by the cosine. Reflections off:
+		// diffuse only. GI off: one mirror reflection, deterministic, so the Lite
+		// preset stays noise-free; a blurred reflection can't be traced along one
+		// direction, so it fades out with roughness instead. Both off (Flat): no
+		// bounce; direct and ambient light still show.
+		if (!enable_reflections && !enable_indirect) return local;
+
+		Vector3 bounce_dir, weight;
+		bool specular;
+		if (!enable_indirect) {
+			bounce_dir = Vector3Normalize(Vector3Reflect(ray.direction, p.normal));
+			weight = Vector3Scale(fresnel_schlick(s.n_v, s.f0), 1.0f - std::clamp(p.roughness, 0.0f, 1.0f));
+			specular = true;
+			if (std::max({ weight.x, weight.y, weight.z }) <= 0.0f) return local;
+		} else if (!brdf_sample(s, enable_reflections ? s.p_spec : 0.0f, seed, bounce_dir, weight, specular)) {
+			return local; // drawn below the surface: the path ends
+		}
+
+		const Vector3 next_throughput = { throughput.x * weight.x, throughput.y * weight.y, throughput.z * weight.z };
+		const float survival = roulette(next_throughput);
+		if (survival == 0.0f) return local;
+
+		// Emitters met by a sharp specular bounce count there; every other lobe
+		// already took them through next event estimation (see direct_light).
+		const bool next_allow_emissive = specular && s.sharp;
+		Vector3 found = trace_ray({ shadow_origin, bounce_dir }, depth + 1, seed, next_allow_emissive,
+			Vector3Scale(next_throughput, survival));
 
 		// ==========================================
 		// 6. COMBINE
 		// ==========================================
-		return Vector3{
-			p.base_color.x * (direct.x + ambient.x) + bounce.x,
-			p.base_color.y * (direct.y + ambient.y) + bounce.y,
-			p.base_color.z * (direct.z + ambient.z) + bounce.z
+		return {
+			local.x + found.x * weight.x * survival,
+			local.y + found.y * weight.y * survival,
+			local.z + found.z * weight.z * survival
 		};
 	}
 

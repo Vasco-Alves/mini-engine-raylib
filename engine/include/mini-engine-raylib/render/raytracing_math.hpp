@@ -135,4 +135,56 @@ namespace me::raytracing {
 
 	Vector3 sample_sky(const Vector3& dir);
 
+	// --- GGX microfacet BRDF (Cook-Torrance, metallic-roughness) ---
+	// The opaque surface model of both path tracer backends (raytracer.comp has
+	// the same functions): the GGX distribution with separable Smith masking and
+	// Schlick's Fresnel term, F0 = 4% for non-metals and the base colour for
+	// metals, plus a Lambert lobe weighted by what the Fresnel term leaves and by
+	// 1 - metallic. Roughness is perceptual: the GGX width is its square.
+
+	// Roughness below which the specular lobe counts as sharp. Its reflections
+	// of emissive objects then come from the bounce ray rather than from next
+	// event estimation, which would seldom land inside so narrow a lobe and
+	// spike when it did; point and directional lights, which no ray can hit,
+	// are reflected through a lobe at least this wide.
+	constexpr float SHARP_ROUGHNESS = 0.2f;
+	constexpr float SHARP_ALPHA = SHARP_ROUGHNESS * SHARP_ROUGHNESS;
+
+	float   luminance(const Vector3& c);
+	float   ggx_alpha(float roughness);       // GGX width: roughness squared, kept off zero
+	float   ggx_D(float n_h, float alpha);    // normal distribution
+	float   smith_G1(float n_x, float alpha); // masking of one direction (Smith, GGX)
+	Vector3 fresnel_schlick(float cos_t, const Vector3& f0);
+	// Two unit vectors completing n to an orthonormal basis (Duff et al. 2017).
+	void    orthonormal_basis(const Vector3& n, Vector3& t, Vector3& b);
+	// A microfacet normal drawn from the normals of the GGX surface that are
+	// visible from v_local (unit, z up), in local space (Heitz 2018).
+	Vector3 sample_ggx_vndf(const Vector3& v_local, float alpha, float u1, float u2);
+
+	// An opaque shading point, ready for the BRDF.
+	struct Shading {
+		Vector3 n;        // unit surface normal, on the viewer's side
+		Vector3 v;        // unit direction to the viewer
+		float   n_v;      // dot(n, v), kept off zero
+		Vector3 f0;       // specular reflectance at normal incidence
+		Vector3 diffuse;  // Lambert albedo: base colour * (1 - F(n.v)) * (1 - metallic)
+		float   alpha;    // GGX width
+		bool    sharp;    // roughness below SHARP_ROUGHNESS
+		float   p_spec;   // chance a bounce samples the specular lobe
+	};
+	Shading make_shading(const Vector3& n, const Vector3& v, const Vector3& base_color, float roughness, float metallic);
+
+	// The BRDF for light arriving from l (unit; the cosine is not included).
+	// spec_alpha is the specular lobe's width, or 0 to leave that lobe out.
+	Vector3 brdf_eval(const Shading& s, const Vector3& l, float spec_alpha);
+	// The density, per solid angle, with which brdf_sample draws l when it
+	// takes the specular lobe with chance p_spec (for multiple importance
+	// sampling, and checked by the tests).
+	float   brdf_pdf(const Shading& s, const Vector3& l, float p_spec);
+	// Draws a bounce direction: with chance p_spec the specular lobe, through
+	// GGX's visible normals, else the diffuse lobe by the cosine. weight is
+	// f * cos / pdf of the lobe taken, divided by the chance of taking it.
+	// False when the direction falls below the surface: the path ends there.
+	bool    brdf_sample(const Shading& s, float p_spec, uint32_t& seed, Vector3& l, Vector3& weight, bool& specular);
+
 } // namespace me::raytracing

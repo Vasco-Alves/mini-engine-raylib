@@ -396,9 +396,171 @@ vec3 shadow_transmittance(vec3 origin, vec3 dir, float max_t) {
 }
 
 // ============================================================================
+// GGX MICROFACET BRDF (Cook-Torrance, metallic-roughness)
+// ============================================================================
+// The opaque surface model; raytracing_math.cpp has the same functions for the
+// CPU backend, and the two must stay in step. The GGX distribution with
+// separable Smith masking and Schlick's Fresnel term, F0 = 4% for non-metals
+// and the base colour for metals, plus a Lambert lobe weighted by what the
+// Fresnel term leaves and by 1 - metallic. Roughness is perceptual: the GGX
+// width is its square.
+//
+// Unlike the CPU code, these functions take the raw material and derive what
+// each one needs on the spot instead of sharing a precomputed shading record:
+// holding that record across the shadow rays' BVH walks and the bounce made
+// the kernel 1.4x slower on the RTX 4070 Laptop (register pressure; measured),
+// and recomputing a Fresnel term costs next to nothing.
+
+// Roughness below which the specular lobe counts as sharp. Its reflections of
+// emissive objects then come from the bounce ray rather than from next event
+// estimation, which would seldom land inside so narrow a lobe and spike when
+// it did; point and directional lights, which no ray can hit, are reflected
+// through a lobe at least this wide.
+const float SHARP_ROUGHNESS = 0.2;
+const float SHARP_ALPHA = SHARP_ROUGHNESS * SHARP_ROUGHNESS;
+
+float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+// GGX width: roughness squared, kept off zero.
+float ggx_alpha(float roughness) {
+    float r = clamp(roughness, 0.0, 1.0);
+    return max(r * r, 1e-3);
+}
+
+float ggx_D(float n_h, float a) {
+    float a2 = a * a;
+    float d = n_h * n_h * (a2 - 1.0) + 1.0;
+    return a2 / (PI * d * d);
+}
+
+// Masking of one direction (Smith, GGX).
+float smith_G1(float n_x, float a) {
+    float a2 = a * a;
+    return 2.0 * n_x / (n_x + sqrt(a2 + (1.0 - a2) * n_x * n_x));
+}
+
+vec3 fresnel_schlick(float cos_t, vec3 f0) {
+    float m = 1.0 - clamp(cos_t, 0.0, 1.0);
+    float m5 = m * m * m * m * m;
+    return f0 + (vec3(1.0) - f0) * m5;
+}
+
+// Two unit vectors completing n to an orthonormal basis (Duff et al. 2017).
+void orthonormal_basis(vec3 n, out vec3 t, out vec3 b) {
+    float sgn = n.z >= 0.0 ? 1.0 : -1.0;
+    float a = -1.0 / (sgn + n.z);
+    float c = n.x * n.y * a;
+    t = vec3(1.0 + sgn * n.x * n.x * a, sgn * c, -sgn * n.x);
+    b = vec3(c, sgn + n.y * n.y * a, -n.y);
+}
+
+// A microfacet normal drawn from the normals of the GGX surface that are
+// visible from v (local space, z up), as in Heitz 2018.
+vec3 sample_ggx_vndf(vec3 v, float a, float u1, float u2) {
+    // The view direction stretched to the hemisphere configuration, and a basis
+    // around it (any one when it is the pole).
+    vec3 vh = normalize(vec3(a * v.x, a * v.y, v.z));
+    float lensq = vh.x * vh.x + vh.y * vh.y;
+    vec3 t1 = lensq > 0.0 ? vec3(-vh.y, vh.x, 0.0) * inversesqrt(lensq) : vec3(1.0, 0.0, 0.0);
+    vec3 t2 = cross(vh, t1);
+    // A point on the projected area of the visible hemisphere.
+    float r = sqrt(clamp(u1, 0.0, 1.0));
+    float phi = 2.0 * PI * u2;
+    float p1 = r * cos(phi);
+    float s = 0.5 * (1.0 + vh.z);
+    float p2 = (1.0 - s) * sqrt(max(0.0, 1.0 - p1 * p1)) + s * r * sin(phi);
+    // Back onto the hemisphere, then unstretched.
+    float p3 = sqrt(max(0.0, 1.0 - p1 * p1 - p2 * p2));
+    vec3 nh = t1 * p1 + t2 * p2 + vh * p3;
+    return normalize(vec3(a * nh.x, a * nh.y, max(0.0, nh.z)));
+}
+
+// Specular reflectance at normal incidence.
+vec3 specular_f0(vec3 base_color, float metallic) {
+    return vec3(0.04) + (base_color - vec3(0.04)) * clamp(metallic, 0.0, 1.0);
+}
+
+// The Lambert lobe's albedo: base colour * (1 - F(n.v)) * (1 - metallic).
+vec3 diffuse_albedo(vec3 base_color, float metallic, vec3 f0, float n_v) {
+    return base_color * (vec3(1.0) - fresnel_schlick(n_v, f0)) * (1.0 - clamp(metallic, 0.0, 1.0));
+}
+
+// The BRDF for light arriving from l (unit; the cosine is not included), with
+// v the unit direction to the viewer. A delta light (point or directional:
+// no ray can hit one) is reflected through a specular lobe at least
+// SHARP_ALPHA wide; for an emitter a sharp lobe is left out, as its
+// reflection comes from the bounce ray.
+vec3 brdf_eval(vec3 n, vec3 v, vec3 base_color, float roughness, float metallic, vec3 l, bool delta_light) {
+    float n_l = dot(n, l);
+    if (n_l <= 0.0) return vec3(0.0);
+    float n_v = max(dot(n, v), 1e-4);
+    vec3 f0 = specular_f0(base_color, metallic);
+    vec3 f = diffuse_albedo(base_color, metallic, f0, n_v) * INV_PI;
+    float alpha = ggx_alpha(roughness);
+    float spec_alpha = delta_light ? max(alpha, SHARP_ALPHA) : (roughness < SHARP_ROUGHNESS ? 0.0 : alpha);
+    if (spec_alpha > 0.0) {
+        vec3  h   = normalize(v + l);
+        float n_h = max(dot(n, h), 0.0);
+        float v_h = max(dot(v, h), 0.0);
+        float spec = ggx_D(n_h, spec_alpha) * smith_G1(n_v, spec_alpha) * smith_G1(n_l, spec_alpha) / (4.0 * n_v * n_l);
+        f += fresnel_schlick(v_h, f0) * spec;
+    }
+    return f;
+}
+
+// Draws a bounce direction: the specular lobe, through GGX's visible normals,
+// with a chance proportional to the light it reflects (never, with
+// reflections off), else the diffuse lobe by the cosine. weight is
+// f * cos / pdf of the lobe taken, divided by the chance of taking it.
+// False when the direction falls below the surface: the path ends there.
+bool brdf_sample(vec3 n, vec3 v, vec3 base_color, float roughness, float metallic, bool reflections,
+                 inout uint seed, out vec3 l, out vec3 weight, out bool specular) {
+    l = n;
+    weight = vec3(0.0);
+    float m = clamp(metallic, 0.0, 1.0);
+    float n_v = max(dot(n, v), 1e-4);
+    vec3 f0 = specular_f0(base_color, m);
+    vec3 F = fresnel_schlick(n_v, f0);
+    float ws = luminance(F);
+    float wd = luminance(base_color * (vec3(1.0) - F)) * (1.0 - m);
+    float p_spec = reflections ? ((ws + wd > 0.0) ? ws / (ws + wd) : 1.0) : 0.0;
+    if (random_float(seed) < p_spec) {
+        specular = true;
+        float alpha = ggx_alpha(roughness);
+        vec3 t, b;
+        orthonormal_basis(n, t, b);
+        float u1 = random_float(seed);
+        float u2 = random_float(seed);
+        vec3 hl = sample_ggx_vndf(vec3(dot(v, t), dot(v, b), n_v), alpha, u1, u2);
+        vec3 h = t * hl.x + b * hl.y + n * hl.z;
+        float v_h = dot(v, h);
+        l = normalize(h * (2.0 * v_h) - v); // v mirrored about h
+        float n_l = dot(n, l);
+        if (n_l <= 0.0) return false;
+        // With visible-normal sampling, f * cos / pdf reduces to F * G1(l).
+        weight = fresnel_schlick(v_h, f0) * (smith_G1(n_l, alpha) / p_spec);
+    } else {
+        specular = false;
+        float p_diffuse = 1.0 - p_spec;
+        if (p_diffuse <= 0.0) return false;
+        // Cosine-weighted: f * cos / pdf is the albedo itself.
+        l = normalize(n + random_unit_vector(seed));
+        weight = base_color * (vec3(1.0) - F) * ((1.0 - m) / p_diffuse);
+    }
+    return true;
+}
+
+// ============================================================================
 // DIRECT LIGHTING (Next Event Estimation with soft shadows; mirrors the CPU pass)
 // ============================================================================
-vec3 compute_direct(vec3 shadow_origin, vec3 normal, inout uint seed) {
+// Light from the point, directional and emissive lights that the shading
+// point reflects toward the viewer, through its BRDF. Point and directional
+// lights, which no bounce ray can hit, are reflected through a specular lobe at
+// least SHARP_ALPHA wide; emitters skip a sharp lobe, whose reflection of them
+// comes from the bounce ray instead. A sample the BRDF doesn't reflect costs no
+// shadow ray.
+vec3 compute_direct(vec3 shadow_origin, vec3 normal, vec3 view, vec3 base_color, float roughness, float metallic,
+                    inout uint seed) {
     vec3 direct = vec3(0.0);
 
     // Point lights: sample a disk of `radius` → soft shadows; inverse-square falloff.
@@ -426,10 +588,14 @@ vec3 compute_direct(vec3 shadow_origin, vec3 normal, inout uint seed) {
         vec3  ldir  = lvec / ldist;
         float ndotl = max(0.0, dot(normal, ldir));
         if (ndotl <= 0.0) continue;
+        vec3 f = brdf_eval(normal, view, base_color, roughness, metallic, ldir, true);
+        if (f.r + f.g + f.b <= 0.0) continue;
 
         vec3  vis = shadow_transmittance(shadow_origin, ldir, ldist);
         float falloff = 1.0 / max(ldist * ldist, 1e-4);
-        direct += vis * ndotl * l.color * l.intensity * falloff;
+        // The intensity is the irradiance at unit distance times pi: a white
+        // Lambert surface facing the light at that distance shows it as is.
+        direct += vis * f * l.color * (ndotl * l.intensity * falloff * PI);
     }
 
     // Directional lights: cone-sample within the angular radius → soft shadows.
@@ -438,8 +604,10 @@ vec3 compute_direct(vec3 shadow_origin, vec3 normal, inout uint seed) {
         vec3 ldir = (soft_shadows == 1) ? sample_cone(dl.direction, dl.cos_angular, seed) : dl.direction;
         float ndotl = max(0.0, dot(normal, ldir));
         if (ndotl <= 0.0) continue;
+        vec3 f = brdf_eval(normal, view, base_color, roughness, metallic, ldir, true);
+        if (f.r + f.g + f.b <= 0.0) continue;
         vec3 vis = shadow_transmittance(shadow_origin, ldir, 1e38);
-        direct += vis * ndotl * dl.color * dl.intensity;
+        direct += vis * f * dl.color * (ndotl * dl.intensity * PI);
     }
 
     // Emissive area lights (NEE): cone-sample the emitter sphere → soft shadows.
@@ -457,13 +625,16 @@ vec3 compute_direct(vec3 shadow_origin, vec3 normal, inout uint seed) {
         vec3 ldir = (soft_shadows == 1) ? sample_cone(ldir_c, cos_max, seed) : ldir_c;
         float ndotl = max(0.0, dot(normal, ldir));
         if (ndotl <= 0.0) continue;
+        vec3 f = brdf_eval(normal, view, base_color, roughness, metallic, ldir, false);
+        if (f.r + f.g + f.b <= 0.0) continue;
 
         // Stop the shadow ray before the emitter's near surface so it doesn't shadow itself.
         float shadow_max = dist - em.radius - 0.001;
         vec3  vis = vec3(1.0);
         if (shadow_max > 0.001) vis = shadow_transmittance(shadow_origin, ldir, shadow_max);
 
-        direct += vis * em.emission * (ndotl * omega * INV_PI);
+        // Radiance times the cone's solid angle: the cone sample's 1 / pdf.
+        direct += vis * f * em.emission * (ndotl * omega);
     }
 
     return direct;
@@ -566,51 +737,45 @@ void main() {
                 throughput *= pow(max(mat.base_color, vec3(0.001)), vec3(hit.t * mat.tint_strength));
             allow_emissive = true; // glass is specular: it may see emitters
         } else {
-            // Opaque — direct lighting + ambient + scatter (mirrors CPU trace_ray)
-            // Direct light reaches only the diffuse part of the surface: a mirror
-            // or a metal gets none, so it casts no shadow rays.
-            float diffuse_w = mat.roughness * (1.0 - mat.metallic);
-            vec3 direct = (diffuse_w > 0.0) ? compute_direct(shadow_origin, hit.normal, seed) * diffuse_w : vec3(0.0);
+            // Opaque: GGX metallic-roughness BRDF (mirrors the CPU trace_ray).
+            vec3 view = -ray.direction; // rays are unit length
 
-            vec3 ambient = sample_sky(hit.normal) * ambient_strength * mat.roughness;
+            // Direct light through the BRDF. Nothing more than this call needs is
+            // computed before it: values held across its shadow rays' BVH walks
+            // took the kernel past a register threshold (1.4x slower, measured).
+            vec3 local = compute_direct(shadow_origin, hit.normal, view, mat.base_color, mat.roughness, mat.metallic, seed);
 
-            final_color += throughput * mat.base_color * (direct + ambient);
+            // The ambient fill (sky-derived, art-directable) on the diffuse part.
+            vec3  f0  = specular_f0(mat.base_color, mat.metallic);
+            float n_v = max(dot(hit.normal, view), 1e-4);
+            local += sample_sky(hit.normal) * ambient_strength * diffuse_albedo(mat.base_color, mat.metallic, f0, n_v);
+            final_color += throughput * local;
 
-            // Scatter weights gated by the feature toggles: specular (mirror) rises
-            // as roughness falls, diffuse (GI) rises with roughness. A surface whose
-            // behaviour is disabled contributes no bounce — so a matte surface with
-            // GI off stays matte (does NOT become a mirror), a mirror with
-            // reflections off stops reflecting, and Flat mode skips all bounces.
-            float spec_w = (enable_reflections == 1) ? (1.0 - mat.roughness) : 0.0;
-            float diff_w = (enable_indirect == 1)    ? mat.roughness         : 0.0;
-            if (spec_w + diff_w <= 1e-4) break; // direct + ambient only
-
-            // The direction is chosen by which feature is on, so each stays correct
-            // alone: with GI off the bounce is a pure (deterministic) reflection.
-            vec3 reflect_dir = reflect(normalize(ray.direction), hit.normal);
-            vec3 diffuse_dir = (enable_indirect == 1)
-                ? normalize(hit.normal + random_unit_vector(seed))
-                : reflect_dir;
-            vec3 new_dir;
-            if (enable_reflections == 1 && enable_indirect == 1)
-                new_dir = normalize(mix(reflect_dir, diffuse_dir, mat.roughness));
-            else if (enable_indirect == 1)
-                new_dir = diffuse_dir;   // reflections off → pure diffuse GI
-            else
-                new_dir = reflect_dir;   // GI off → pure mirror (no noise)
-            if (dot(new_dir, hit.normal) < 0.0) new_dir = (enable_indirect == 1) ? diffuse_dir : reflect_dir;
-
-            float white_blend = (1.0 - mat.metallic) * (1.0 - mat.roughness);
-            vec3  bounce_tint = mix(mat.base_color, vec3(1.0), white_blend);
-            // A cosine-weighted diffuse bounce carries the full albedo (see the CPU path).
-            float bw          = spec_w + diff_w;
+            // The bounce, gated by the feature toggles. Both on: a direction drawn
+            // from the BRDF, the specular lobe through GGX's visible normals or the
+            // diffuse one by the cosine. Reflections off: diffuse only. GI off: one
+            // mirror reflection, deterministic, so the Lite preset stays noise-free;
+            // a blurred reflection can't be traced along one direction, so it fades
+            // out with roughness instead. Both off (Flat): no bounce.
+            if (enable_reflections == 0 && enable_indirect == 0) break;
+            vec3 new_dir, weight;
+            bool specular;
+            if (enable_indirect == 0) {
+                new_dir  = reflect(ray.direction, hit.normal);
+                weight   = fresnel_schlick(n_v, f0) * (1.0 - clamp(mat.roughness, 0.0, 1.0));
+                specular = true;
+                if (max(weight.r, max(weight.g, weight.b)) <= 0.0) break;
+            } else if (!brdf_sample(hit.normal, view, mat.base_color, mat.roughness, mat.metallic,
+                                    enable_reflections == 1, seed, new_dir, weight, specular)) {
+                break; // drawn below the surface: the path ends
+            }
 
             ray.origin    = shadow_origin;
             ray.direction = new_dir;
-            throughput   *= bounce_tint * bw;
-            // A specular bounce may show emitters; a diffuse one already got them
-            // via NEE. With GI off the bounce is always specular.
-            allow_emissive = (mat.roughness < 0.1) || (enable_indirect == 0);
+            throughput   *= weight;
+            // Emitters met by a sharp specular bounce count there; every other lobe
+            // already took them through next event estimation (compute_direct).
+            allow_emissive = specular && mat.roughness < SHARP_ROUGHNESS;
         }
 
         // Russian roulette (Arvo & Kirk 1990, as in PBRT and Mitsuba): the path
@@ -620,8 +785,9 @@ void main() {
         // survivors keep a weight of about 1. It starts after the third bounce:
         // cutting earlier saves time but adds more noise than it saves (measured
         // on a Cornell box and the demo scene). It runs after this vertex's direct
-        // light, which counts either way.
-        if (bounce >= 3) {
+        // light, which counts either way. Not with GI off: the paths left are short
+        // mirror and glass chains, and the Lite preset is meant to be noise-free.
+        if (bounce >= 3 && enable_indirect == 1) {
             float p_continue = min(max(throughput.r, max(throughput.g, throughput.b)), 1.0);
             if (p_continue < 1.0) {
                 if (random_float(seed) >= p_continue) break;

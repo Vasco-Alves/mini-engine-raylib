@@ -28,6 +28,13 @@ target_link_libraries(physics_events_test PRIVATE engine raylib Jolt)
 
 add_test(NAME physics_events COMMAND physics_events_test)
 
+# Headless tests for the path tracer's GGX BRDF: sampling weights against the
+# evaluated BRDF and pdf, reflected energy, finite results at the extremes.
+add_executable(brdf_test brdf.cpp)
+target_link_libraries(brdf_test PRIVATE engine raylib Jolt)
+
+add_test(NAME brdf COMMAND brdf_test)
+
 # Dev tool: compiles the raytracer compute shader to validate GLSL edits. Opens a
 # brief GL window (compute needs a 4.3 context), so it's not registered with CTest.
 add_executable(shader_check shader_check.cpp)

@@ -99,12 +99,15 @@ namespace me::systems {
 		// --- Feature toggles (shared by both backends and exported games) ---
 		// Each off both removes work AND removes a noise source (when stochastic):
 		//   soft_shadows off → shadow rays aim at the light center → HARD, noise-free
-		//   indirect off     → no diffuse GI bounce (the biggest noise + cost source)
+		//   indirect off     → no bounce drawn from the BRDF (the biggest noise + cost
+		//                      source): an opaque surface reflects only along the
+		//                      mirror direction, fading out with roughness, and the
+		//                      Russian roulette is off
 		//   reflections off  → opaque surfaces don't bounce specularly (no mirrors)
 		//   refraction off   → glass renders as a solid matte object (no see-through)
-		// Mirror reflections and sharp (roughness-0) glass are deterministic, so
-		// "indirect + soft shadows off, reflections + refraction on" is still
-		// noise-free — see RenderQualityPreset.
+		// So "indirect + soft shadows off, reflections + refraction on" (Lite) renders
+		// opaque scenes noise-free; glass still picks reflection or refraction at
+		// random on each hit, which leaves some noise on it — see RenderQualityPreset.
 		bool enable_soft_shadows = true;
 		bool enable_indirect = true;
 		bool enable_reflections = true;
@@ -186,9 +189,9 @@ namespace me::systems {
 		// (zero if an opaque surface blocks it; tinted by any glass it crosses).
 		Vector3 shadow_transmittance(const Vector3& origin, const Vector3& dir, float max_t);
 
-		// Light reaching a surface point straight from the point, directional and
-		// emissive lights, shadows included, before the diffuse weight.
-		Vector3 direct_light(const me::raytracing::HitPayload& p, const Vector3& shadow_origin, uint32_t& seed);
+		// Light from the point, directional and emissive lights that a surface
+		// point reflects toward the viewer (shadows included, through its BRDF).
+		Vector3 direct_light(const me::raytracing::Shading& s, const Vector3& shadow_origin, uint32_t& seed);
 
 		// Evaluates the art-directable sky gradient (horizon -> zenith -> intensity).
 		// Used both as the background for escaping rays and as the ambient source.
