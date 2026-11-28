@@ -107,6 +107,7 @@ namespace me::systems {
 			if (m_ComputeShaderProgram != 0) {
 				cache_gpu_uniform_locations();
 				recreate_accum_texture();
+				create_specular_lut();
 				me::logger::info("Compute Shader compiled and linked successfully!");
 			} else {
 				me::logger::error("Failed to link compute shader program!");
@@ -144,6 +145,23 @@ namespace me::systems {
 		m_Loc.enable_reflections = loc("enable_reflections");
 		m_Loc.enable_refraction = loc("enable_refraction");
 		m_Loc.enable_indirect = loc("enable_indirect");
+		m_Loc.specular_albedo_lut = loc("specular_albedo_lut");
+	}
+
+	void RaytracerSystem::create_specular_lut() {
+		if (m_SpecularLutTexture != 0) return;
+		const int n = me::raytracing::SPECULAR_LUT_SIZE;
+		const float* table = me::raytracing::specular_albedo_table();
+		std::vector<float> texels(static_cast<size_t>(n) * n * 4, 0.0f);
+		for (int k = 0; k < n * n; ++k) {
+			texels[k * 4 + 0] = table[k * 2 + 0]; // A
+			texels[k * 4 + 1] = table[k * 2 + 1]; // B
+		}
+		m_SpecularLutTexture = rlLoadTexture(texels.data(), n, n, RL_PIXELFORMAT_UNCOMPRESSED_R32G32B32A32, 1);
+		rlTextureParameters(m_SpecularLutTexture, RL_TEXTURE_MIN_FILTER, RL_TEXTURE_FILTER_LINEAR);
+		rlTextureParameters(m_SpecularLutTexture, RL_TEXTURE_MAG_FILTER, RL_TEXTURE_FILTER_LINEAR);
+		rlTextureParameters(m_SpecularLutTexture, RL_TEXTURE_WRAP_S, RL_TEXTURE_WRAP_CLAMP);
+		rlTextureParameters(m_SpecularLutTexture, RL_TEXTURE_WRAP_T, RL_TEXTURE_WRAP_CLAMP);
 	}
 
 	void RaytracerSystem::recreate_accum_texture() {
@@ -163,6 +181,10 @@ namespace me::systems {
 		if (m_AccumTextureId != 0) {
 			rlUnloadTexture(m_AccumTextureId);
 			m_AccumTextureId = 0;
+		}
+		if (m_SpecularLutTexture != 0) {
+			rlUnloadTexture(m_SpecularLutTexture);
+			m_SpecularLutTexture = 0;
 		}
 
 		// Zeroed so the destructor's on_stop() doesn't delete it a second time
@@ -811,7 +833,7 @@ namespace me::systems {
 		bool specular;
 		if (!enable_indirect) {
 			bounce_dir = Vector3Normalize(Vector3Reflect(ray.direction, p.normal));
-			weight = Vector3Scale(fresnel_schlick(s.n_v, s.f0), 1.0f - std::clamp(p.roughness, 0.0f, 1.0f));
+			weight = Vector3Scale(s.spec_albedo, 1.0f - std::clamp(p.roughness, 0.0f, 1.0f));
 			specular = true;
 			if (std::max({ weight.x, weight.y, weight.z }) <= 0.0f) return local;
 		} else if (!brdf_sample(s, enable_reflections ? s.p_spec : 0.0f, seed, bounce_dir, weight, specular)) {
@@ -1202,6 +1224,13 @@ namespace me::systems {
 		rlBindImageTexture(m_OutputTexture.id, 0, m_OutputTexture.format, false);
 		// ...and the float running sum it tonemaps from.
 		rlBindImageTexture(m_AccumTextureId, 1, RL_PIXELFORMAT_UNCOMPRESSED_R32G32B32A32, false);
+		// The specular albedo table, on a texture unit nothing else uses (the
+		// rasterizer keeps its shadow map on 10).
+		const int lut_unit = 12;
+		rlActiveTextureSlot(lut_unit);
+		rlEnableTexture(m_SpecularLutTexture);
+		rlActiveTextureSlot(0);
+		rlSetUniform(m_Loc.specular_albedo_lut, &lut_unit, RL_SHADER_UNIFORM_INT, 1);
 
 		// 4. DISPATCH — in horizontal row bands, never one giant dispatch.
 		// A single full-image dispatch at export resolutions (with high bounce

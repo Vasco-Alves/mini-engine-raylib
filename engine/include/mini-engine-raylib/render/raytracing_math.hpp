@@ -139,8 +139,9 @@ namespace me::raytracing {
 	// The opaque surface model of both path tracer backends (raytracer.comp has
 	// the same functions): the GGX distribution with separable Smith masking and
 	// Schlick's Fresnel term, F0 = 4% for non-metals and the base colour for
-	// metals, plus a Lambert lobe weighted by what the Fresnel term leaves and by
-	// 1 - metallic. Roughness is perceptual: the GGX width is its square.
+	// metals, plus a Lambert lobe for the light the specular lobe doesn't
+	// reflect (its directional albedo), weighted by 1 - metallic. Roughness is
+	// perceptual: the GGX width is its square.
 
 	// Roughness below which the specular lobe counts as sharp. Its reflections
 	// of emissive objects then come from the bounce ray rather than from next
@@ -155,6 +156,19 @@ namespace me::raytracing {
 	float   ggx_D(float n_h, float alpha);    // normal distribution
 	float   smith_G1(float n_x, float alpha); // masking of one direction (Smith, GGX)
 	Vector3 fresnel_schlick(float cos_t, const Vector3& f0);
+	// What the specular lobe reflects in all of the light arriving along v,
+	// n_v = dot(n, v): its directional albedo, interpolated from a table of the
+	// lobe's own albedo over dot(n, v) and roughness (the specular_albedo_lut
+	// tool writes it into raytracing_math.cpp). Splitting the light with it
+	// rather than with F(n.v), which tends to 1 edge-on at any roughness, keeps
+	// rough surfaces from turning black when seen edge-on: the specular lobe of
+	// a rough surface can't reflect what that F would take from the diffuse one.
+	constexpr int SPECULAR_LUT_SIZE = 32;
+	Vector3 specular_albedo(const Vector3& f0, float n_v, float roughness);
+	// The table itself, (A, B) pairs row by row: one row per roughness from 0
+	// to 1, one pair per dot(n, v) at the centre of each of SPECULAR_LUT_SIZE
+	// cells. The GPU backend samples it from a texture made of these numbers.
+	const float* specular_albedo_table();
 	// Two unit vectors completing n to an orthonormal basis (Duff et al. 2017).
 	void    orthonormal_basis(const Vector3& n, Vector3& t, Vector3& b);
 	// A microfacet normal drawn from the normals of the GGX surface that are
@@ -167,7 +181,8 @@ namespace me::raytracing {
 		Vector3 v;        // unit direction to the viewer
 		float   n_v;      // dot(n, v), kept off zero
 		Vector3 f0;       // specular reflectance at normal incidence
-		Vector3 diffuse;  // Lambert albedo: base colour * (1 - F(n.v)) * (1 - metallic)
+		Vector3 spec_albedo; // what the specular lobe reflects in all (specular_albedo)
+		Vector3 diffuse;  // Lambert albedo: base colour * (1 - spec_albedo) * (1 - metallic)
 		float   alpha;    // GGX width
 		bool    sharp;    // roughness below SHARP_ROUGHNESS
 		float   p_spec;   // chance a bounce samples the specular lobe

@@ -87,6 +87,7 @@ uniform int soft_shadows;        // 1 = sample the light area (soft), 0 = hard s
 uniform int enable_reflections;  // opaque specular (mirror) bounce
 uniform int enable_refraction;   // glass transmission (0 = glass renders matte solid)
 uniform int enable_indirect;     // diffuse GI bounce
+uniform sampler2D specular_albedo_lut; // the GGX lobe's albedo table (see specular_albedo)
 uniform int   row_offset;     // first image row of this dispatch — the host splits
                               // big frames into row bands so no single dispatch can
                               // outlive the OS GPU watchdog (TDR) at export sizes
@@ -401,9 +402,9 @@ vec3 shadow_transmittance(vec3 origin, vec3 dir, float max_t) {
 // The opaque surface model; raytracing_math.cpp has the same functions for the
 // CPU backend, and the two must stay in step. The GGX distribution with
 // separable Smith masking and Schlick's Fresnel term, F0 = 4% for non-metals
-// and the base colour for metals, plus a Lambert lobe weighted by what the
-// Fresnel term leaves and by 1 - metallic. Roughness is perceptual: the GGX
-// width is its square.
+// and the base colour for metals, plus a Lambert lobe for the light the
+// specular lobe doesn't reflect (its directional albedo), weighted by
+// 1 - metallic. Roughness is perceptual: the GGX width is its square.
 //
 // Unlike the CPU code, these functions take the raw material and derive what
 // each one needs on the spot instead of sharing a precomputed shading record:
@@ -480,9 +481,26 @@ vec3 specular_f0(vec3 base_color, float metallic) {
     return vec3(0.04) + (base_color - vec3(0.04)) * clamp(metallic, 0.0, 1.0);
 }
 
-// The Lambert lobe's albedo: base colour * (1 - F(n.v)) * (1 - metallic).
-vec3 diffuse_albedo(vec3 base_color, float metallic, vec3 f0, float n_v) {
-    return base_color * (vec3(1.0) - fresnel_schlick(n_v, f0)) * (1.0 - clamp(metallic, 0.0, 1.0));
+// What the specular lobe reflects in all of the light arriving along v: its
+// directional albedo E(F0) = F0 * A + B, from the table of the lobe's own
+// albedo in raytracing_math.cpp, which RaytracerSystem uploads as a texture:
+// (A, B) per texel, dot(n, v) across (texel centres), roughness from 0 to 1
+// down (first and last rows at the ends), sampled with bilinear filtering.
+// Splitting the light with it rather than with F(n.v), which tends to 1
+// edge-on at any roughness, keeps rough surfaces from turning black when seen
+// edge-on. (Held in the shader as a constant array, the table made the kernel
+// 2.7x slower: every thread indexed it differently.)
+const float SPECULAR_LUT_SIZE = 32.0;
+vec3 specular_albedo(vec3 f0, float n_v, float roughness) {
+    vec2 uv = vec2(n_v, (clamp(roughness, 0.0, 1.0) * (SPECULAR_LUT_SIZE - 1.0) + 0.5) / SPECULAR_LUT_SIZE);
+    vec2 ab = textureLod(specular_albedo_lut, uv, 0.0).rg;
+    return clamp(f0 * ab.x + ab.y, 0.0, 1.0);
+}
+
+// The Lambert lobe's albedo: the base colour times what the specular lobe
+// leaves, times 1 - metallic.
+vec3 diffuse_albedo(vec3 base_color, float metallic, vec3 f0, float n_v, float roughness) {
+    return base_color * (vec3(1.0) - specular_albedo(f0, n_v, roughness)) * (1.0 - clamp(metallic, 0.0, 1.0));
 }
 
 // The BRDF for light arriving from l (unit; the cosine is not included), with
@@ -495,7 +513,7 @@ vec3 brdf_eval(vec3 n, vec3 v, vec3 base_color, float roughness, float metallic,
     if (n_l <= 0.0) return vec3(0.0);
     float n_v = max(dot(n, v), 1e-4);
     vec3 f0 = specular_f0(base_color, metallic);
-    vec3 f = diffuse_albedo(base_color, metallic, f0, n_v) * INV_PI;
+    vec3 f = diffuse_albedo(base_color, metallic, f0, n_v, roughness) * INV_PI;
     float alpha = ggx_alpha(roughness);
     float spec_alpha = delta_light ? max(alpha, SHARP_ALPHA) : (roughness < SHARP_ROUGHNESS ? 0.0 : alpha);
     if (spec_alpha > 0.0) {
@@ -520,9 +538,9 @@ bool brdf_sample(vec3 n, vec3 v, vec3 base_color, float roughness, float metalli
     float m = clamp(metallic, 0.0, 1.0);
     float n_v = max(dot(n, v), 1e-4);
     vec3 f0 = specular_f0(base_color, m);
-    vec3 F = fresnel_schlick(n_v, f0);
-    float ws = luminance(F);
-    float wd = luminance(base_color * (vec3(1.0) - F)) * (1.0 - m);
+    vec3 E = specular_albedo(f0, n_v, roughness);
+    float ws = luminance(E);
+    float wd = luminance(base_color * (vec3(1.0) - E)) * (1.0 - m);
     float p_spec = reflections ? ((ws + wd > 0.0) ? ws / (ws + wd) : 1.0) : 0.0;
     if (random_float(seed) < p_spec) {
         specular = true;
@@ -545,7 +563,7 @@ bool brdf_sample(vec3 n, vec3 v, vec3 base_color, float roughness, float metalli
         if (p_diffuse <= 0.0) return false;
         // Cosine-weighted: f * cos / pdf is the albedo itself.
         l = normalize(n + random_unit_vector(seed));
-        weight = base_color * (vec3(1.0) - F) * ((1.0 - m) / p_diffuse);
+        weight = base_color * (vec3(1.0) - E) * ((1.0 - m) / p_diffuse);
     }
     return true;
 }
@@ -748,7 +766,7 @@ void main() {
             // The ambient fill (sky-derived, art-directable) on the diffuse part.
             vec3  f0  = specular_f0(mat.base_color, mat.metallic);
             float n_v = max(dot(hit.normal, view), 1e-4);
-            local += sample_sky(hit.normal) * ambient_strength * diffuse_albedo(mat.base_color, mat.metallic, f0, n_v);
+            local += sample_sky(hit.normal) * ambient_strength * diffuse_albedo(mat.base_color, mat.metallic, f0, n_v, mat.roughness);
             final_color += throughput * local;
 
             // The bounce, gated by the feature toggles. Both on: a direction drawn
@@ -762,7 +780,7 @@ void main() {
             bool specular;
             if (enable_indirect == 0) {
                 new_dir  = reflect(ray.direction, hit.normal);
-                weight   = fresnel_schlick(n_v, f0) * (1.0 - clamp(mat.roughness, 0.0, 1.0));
+                weight   = specular_albedo(f0, n_v, mat.roughness) * (1.0 - clamp(mat.roughness, 0.0, 1.0));
                 specular = true;
                 if (max(weight.r, max(weight.g, weight.b)) <= 0.0) break;
             } else if (!brdf_sample(hit.normal, view, mat.base_color, mat.roughness, mat.metallic,

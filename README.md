@@ -109,7 +109,7 @@ Five headless tests — scene serialization round-trip, animation evaluation, th
 ctest --preset x64-debug
 ```
 
-Three dev tools build alongside them but stay out of CTest: `shader_check` compiles the raytracer compute shader (it opens a brief GL window), `bvh_bench` times the path tracer's BVH against an exhaustive search over the same primitives, and `render_bench` renders a scene file headlessly through the path tracer, as *Export to PNG* does, and reports the time per sample on either backend (`render_bench scene.json out.png --samples 256 --backend cpu`; run it without arguments for the options). Run the benchmarks from a Release build: `out/build/x64-release/bin/`.
+Four dev tools build alongside them but stay out of CTest: `shader_check` compiles the engine's shaders (it opens a brief GL window), `specular_albedo_lut` regenerates the path tracer's specular albedo table from its GGX lobe, `bvh_bench` times the path tracer's BVH against an exhaustive search over the same primitives, and `render_bench` renders a scene file headlessly through the path tracer, as *Export to PNG* does, and reports the time per sample on either backend (`render_bench scene.json out.png --samples 256 --backend cpu`; run it without arguments for the options). Run the benchmarks from a Release build: `out/build/x64-release/bin/`.
 
 ## Running
 

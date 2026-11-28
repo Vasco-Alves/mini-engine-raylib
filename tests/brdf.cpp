@@ -116,6 +116,36 @@ namespace {
 		}
 	}
 
+	// specular_albedo interpolates a table; the split between the lobes relies
+	// on it matching what the specular lobe really reflects (the mean weight of
+	// its own samples), also between the table's cells.
+	// (n.v of 0.05 and roughness of 0.3 or 0.7 fall between cells.)
+	void test_specular_albedo_fit() {
+		const Vector3 n = { 0.0f, 0.0f, 1.0f };
+		double worst = 0.0;
+		for (float roughness : { 0.1f, 0.3f, 0.5f, 0.7f, 0.9f, 1.0f }) {
+			for (float n_v : { 0.05f, 0.2f, 0.5f, 0.8f, 1.0f }) {
+				for (float f0 : { 0.04f, 1.0f }) {
+					// Metallic, so F0 is the base colour.
+					const Shading s = make_shading(n, tilt(n, std::acos(n_v)), { f0, f0, f0 }, roughness, 1.0f);
+					uint32_t seed = 31u;
+					double sum = 0.0;
+					const int count = 50000;
+					for (int i = 0; i < count; ++i) {
+						Vector3 l, w;
+						bool specular;
+						if (brdf_sample(s, 1.0f, seed, l, w, specular)) sum += w.y;
+					}
+					const double actual = sum / count;
+					const double fit = specular_albedo(s.f0, s.n_v, roughness).y;
+					worst = std::max(worst, std::abs(fit - actual));
+					check(std::abs(fit - actual) <= 0.02, "the specular albedo table matches the lobe", fit, actual);
+				}
+			}
+		}
+		std::printf("[brdf] specular albedo table: worst error %.3f\n", worst);
+	}
+
 	// A white surface never reflects more than it receives, at any roughness,
 	// metalness or angle (single-scattering GGX loses some light when rough).
 	void test_energy() {
@@ -169,6 +199,7 @@ int main() {
 
 	test_weights_match_eval();
 	test_albedo_and_pdf();
+	test_specular_albedo_fit();
 	test_energy();
 	test_finite();
 

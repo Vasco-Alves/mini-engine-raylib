@@ -35,6 +35,12 @@ target_link_libraries(brdf_test PRIVATE engine raylib Jolt)
 
 add_test(NAME brdf COMMAND brdf_test)
 
+# Dev tool: regenerates the specular albedo table in raytracing_math.cpp from
+# the GGX lobe itself; run it after changing the BRDF or its sampling
+# (specular_albedo_lut <repo root>). Writes files, so not in CTest.
+add_executable(specular_albedo_lut specular_albedo_lut.cpp)
+target_link_libraries(specular_albedo_lut PRIVATE engine raylib Jolt)
+
 # Dev tool: compiles the raytracer compute shader to validate GLSL edits. Opens a
 # brief GL window (compute needs a 4.3 context), so it's not registered with CTest.
 add_executable(shader_check shader_check.cpp)
