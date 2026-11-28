@@ -45,6 +45,9 @@ namespace me::systems {
 		void resize(int width, int height);
 
 		Texture2D* get_texture() { return &m_OutputTexture; }
+		// The GPU backend can render: its compute shader built (OpenGL 4.3). When
+		// it can't, on_update renders on the CPU whatever current_backend says.
+		bool       gpu_ready() const { return m_ComputeShaderProgram != 0; }
 		// Returns false (and logs an error) when the file can't be written.
 		bool       export_to_png(const std::string& filepath);
 

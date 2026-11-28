@@ -23,6 +23,9 @@
 //     --rebuilds N       after the first build, rebuild the BVH and the GPU buffers
 //                        N more times and report ms per rebuild: what RT Play pays
 //                        each frame something in the scene moves
+//     --play N           time N RT Play frames (render_realtime_frame, as Play with
+//                        the path tracer renders them) of --samples samples each,
+//                        after a short warm-up, and report ms/frame
 //     --seed N           salt the random streams (default 0). Renders with
 //                        different seeds are independent: render a reference with
 //                        one seed and the images you compare to it with another,
@@ -79,7 +82,7 @@ namespace {
 			"       [--backend cpu|gpu] [--exposure X] [--sky X] [--ambient X] [--no-gi]\n"
 			"       [--no-soft-shadows] [--no-reflections] [--no-refraction] [--game DIR]\n"
 			"       [--aperture X] [--focus D] [--camera X Y Z TX TY TZ [FOV]]\n"
-			"       [--rasterizer [--no-shadows] [--frames N]] [--rebuilds N] [--seed N]\n");
+			"       [--rasterizer [--no-shadows] [--frames N]] [--rebuilds N] [--play N] [--seed N]\n");
 	}
 
 	double ms_since(Clock::time_point t0) {
@@ -101,6 +104,7 @@ int main(int argc, char** argv) {
 	bool rasterizer = false, shadows = true;
 	int frames = 1;
 	int rebuilds = 0;
+	int play_frames = 0;
 	unsigned int seed = 0;
 	std::string game_dir;
 
@@ -136,6 +140,7 @@ int main(int argc, char** argv) {
 		else if (!std::strcmp(a, "--no-shadows")) shadows = false;
 		else if (!std::strcmp(a, "--frames")) frames = std::atoi(next());
 		else if (!std::strcmp(a, "--rebuilds")) rebuilds = std::atoi(next());
+		else if (!std::strcmp(a, "--play")) play_frames = std::atoi(next());
 		else if (!std::strcmp(a, "--seed")) seed = (unsigned int)std::strtoul(next(), nullptr, 10);
 		else if (!std::strcmp(a, "--game")) game_dir = next();
 		else { usage(); return 2; }
@@ -218,6 +223,12 @@ int main(int argc, char** argv) {
 		std::fprintf(stderr, "no output texture\n");
 		return 1;
 	}
+	// Without its compute shader the tracer renders on the CPU instead, which
+	// would be timed and reported as the GPU.
+	if (backend == RenderBackend::GPU && !rt.gpu_ready()) {
+		std::fprintf(stderr, "the GPU backend is unavailable (raytracer.comp did not build)\n");
+		return 1;
+	}
 
 	// Export configuration (EditorApp's "Render & Save").
 	rt.accumulate = true;
@@ -233,6 +244,31 @@ int main(int argc, char** argv) {
 		auto t_rebuild = Clock::now();
 		for (int i = 0; i < rebuilds; ++i) rt.reset_accumulation(&me::get_registry());
 		rebuild_ms = ms_since(t_rebuild) / rebuilds;
+	}
+
+	// RT Play: whole frames of `samples` samples, as the editor's Play mode with
+	// the path tracer and the game runtime render them (the image restarts each
+	// frame). Timed after a short warm-up, with one readback at the end.
+	if (play_frames > 0) {
+		rt.play_samples_per_frame = samples;
+		auto wait_gpu = [&]() {
+			if (backend != RenderBackend::GPU) return;
+			Texture2D* tex = rt.get_texture();
+			RL_FREE(rlReadTexturePixels(tex->id, tex->width, tex->height, tex->format));
+		};
+		for (int i = 0; i < 3; ++i) rt.render_realtime_frame(me::get_registry(), camera, camera_transform);
+		wait_gpu();
+		auto t_play = Clock::now();
+		for (int i = 0; i < play_frames; ++i) rt.render_realtime_frame(me::get_registry(), camera, camera_transform);
+		wait_gpu();
+		const double frame_ms = ms_since(t_play) / play_frames;
+		rt.export_to_png(out);
+		std::printf("%s | %dx%d | RT Play | %d spp/frame | %d bounces | %s | %d frames | %.3f ms/frame\n",
+			out.c_str(), width, height, samples, bounces, backend == RenderBackend::GPU ? "GPU" : "CPU",
+			play_frames, frame_ms);
+		rt.on_stop();
+		CloseWindow();
+		return 0;
 	}
 
 	auto t0 = Clock::now();
