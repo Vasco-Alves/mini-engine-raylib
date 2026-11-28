@@ -83,7 +83,7 @@
                 "Transform": {"x": -2.0, "y": 0.45, "z": 4.4, "rot_x": 0.0, "rot_y": 0.0, "rot_z": 0.0, "sx": 0.45, "sy": 0.45, "sz": 0.45, "parent": 0, "children": []},
                 "Tag": {"name": "Rough 0.05"},
                 "MeshRenderer": {"type": 1, "color_r": 120, "color_g": 170, "color_b": 240, "wireframe": false},
-                "Material": {"color_r": 120, "color_g": 170, "color_b": 240, "color_a": 255, "roughness": 0.05, "metallic": 0.0, "emission_power": 0.0, "transmission": 0.0, "ior": 1.5, "tint_strength": 1.0}
+                "Material": {"color_r": 120, "color_g": 170, "color_b": 240, "color_a": 255, "roughness": 0.05, "metallic": 1.0, "emission_power": 0.0, "transmission": 0.0, "ior": 1.5, "tint_strength": 1.0}
             }
         },
         {
@@ -92,7 +92,7 @@
                 "Transform": {"x": 0.0, "y": 0.45, "z": 4.4, "rot_x": 0.0, "rot_y": 0.0, "rot_z": 0.0, "sx": 0.45, "sy": 0.45, "sz": 0.45, "parent": 0, "children": []},
                 "Tag": {"name": "Rough 0.4"},
                 "MeshRenderer": {"type": 1, "color_r": 120, "color_g": 170, "color_b": 240, "wireframe": false},
-                "Material": {"color_r": 120, "color_g": 170, "color_b": 240, "color_a": 255, "roughness": 0.4, "metallic": 0.0, "emission_power": 0.0, "transmission": 0.0, "ior": 1.5, "tint_strength": 1.0}
+                "Material": {"color_r": 120, "color_g": 170, "color_b": 240, "color_a": 255, "roughness": 0.4, "metallic": 1.0, "emission_power": 0.0, "transmission": 0.0, "ior": 1.5, "tint_strength": 1.0}
             }
         },
         {
@@ -101,7 +101,7 @@
                 "Transform": {"x": 2.0, "y": 0.45, "z": 4.4, "rot_x": 0.0, "rot_y": 0.0, "rot_z": 0.0, "sx": 0.45, "sy": 0.45, "sz": 0.45, "parent": 0, "children": []},
                 "Tag": {"name": "Rough 0.9"},
                 "MeshRenderer": {"type": 1, "color_r": 120, "color_g": 170, "color_b": 240, "wireframe": false},
-                "Material": {"color_r": 120, "color_g": 170, "color_b": 240, "color_a": 255, "roughness": 0.9, "metallic": 0.0, "emission_power": 0.0, "transmission": 0.0, "ior": 1.5, "tint_strength": 1.0}
+                "Material": {"color_r": 120, "color_g": 170, "color_b": 240, "color_a": 255, "roughness": 0.9, "metallic": 1.0, "emission_power": 0.0, "transmission": 0.0, "ior": 1.5, "tint_strength": 1.0}
             }
         }
     ]
