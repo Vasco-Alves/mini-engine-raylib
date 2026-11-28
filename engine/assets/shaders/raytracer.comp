@@ -42,7 +42,11 @@ struct GPUEmitter {
 // ============================================================================
 // SSBO BINDINGS
 // ============================================================================
-layout(std430, binding = 1) readonly buffer NodeBuffer  { GPUNode      bvh_nodes[]; };
+// The top-level BVH over the scene's entities, rebuilt whenever they move, and
+// the models' own BVHs, uploaded once per model and shared by every entity
+// using it. (GL 4.3 guarantees only 8 SSBO bindings, 0-7.)
+layout(std430, binding = 0) readonly buffer BlasNodeBuffer { GPUNode blas_nodes[]; };
+layout(std430, binding = 1) readonly buffer NodeBuffer  { GPUNode      tlas_nodes[]; };
 layout(std430, binding = 2) readonly buffer TriBuffer   { GPUTriangle  triangles[];  };
 layout(std430, binding = 3) readonly buffer MatBuffer   { GPUMaterial  materials[];  };
 layout(std430, binding = 4) readonly buffer PrimBuffer  { GPUPrimitive primitives[]; };
@@ -251,9 +255,26 @@ bool traverse_blas(vec3 ro, vec3 rd, int blas_root, float max_t, out float best_
     vec3 inv_dir = safe_inv_dir(rd); best_t = max_t; bool hit = false;
     int stack[64]; int top=0; stack[top++]=blas_root;
     while (top > 0) {
-        GPUNode node = bvh_nodes[stack[--top]];
+        GPUNode node = blas_nodes[stack[--top]];
         if (intersect_aabb(ro, inv_dir, node.bounds_min, node.bounds_max, best_t) >= 1e37) continue;
-        if (node.count > 0u) {
+        // Descend along the nearer child, pushing the farther one, until a
+        // leaf (or a node whose children both miss).
+        bool at_leaf = true;
+        while (node.count == 0u) {
+            int l = int(node.left_child), r = l + 1;
+            float tl = intersect_aabb(ro, inv_dir, blas_nodes[l].bounds_min, blas_nodes[l].bounds_max, best_t);
+            float tr = intersect_aabb(ro, inv_dir, blas_nodes[r].bounds_min, blas_nodes[r].bounds_max, best_t);
+            int next;
+            if (tl < 1e37 && tr < 1e37) {
+                if (tl <= tr) { stack[top++] = r; next = l; }
+                else          { stack[top++] = l; next = r; }
+            } else if (tl < 1e37) next = l;
+            else if (tr < 1e37) next = r;
+            else { at_leaf = false; break; }
+            node = blas_nodes[next];
+        }
+        if (!at_leaf) continue;
+        {
             for (uint i=node.left_child; i<node.left_child+node.count; i++) {
                 float t;
                 if (intersect_triangle_mt(ro, rd, triangles[i].v0, triangles[i].v1, triangles[i].v2, t) && t < best_t) {
@@ -261,17 +282,6 @@ bool traverse_blas(vec3 ro, vec3 rd, int blas_root, float max_t, out float best_
                     best_n=normalize(cross(triangles[i].v1-triangles[i].v0, triangles[i].v2-triangles[i].v0));
                 }
             }
-        } else {
-            // Push the farther child first so the nearer one is examined next, as on
-            // the CPU: a close hit found early lets best_t prune the rest of the tree.
-            int l = int(node.left_child), r = l + 1;
-            float tl = intersect_aabb(ro, inv_dir, bvh_nodes[l].bounds_min, bvh_nodes[l].bounds_max, best_t);
-            float tr = intersect_aabb(ro, inv_dir, bvh_nodes[r].bounds_min, bvh_nodes[r].bounds_max, best_t);
-            if (tl < 1e37 && tr < 1e37) {
-                if (tl <= tr) { stack[top++] = r; stack[top++] = l; }
-                else          { stack[top++] = l; stack[top++] = r; }
-            } else if (tl < 1e37) stack[top++] = l;
-            else if (tr < 1e37) stack[top++] = r;
         }
     }
     return hit;
@@ -287,10 +297,26 @@ bool traverse_scene(Ray ray, float max_t, out HitInfo hit) {
     int stack[64]; int top=0; stack[top++]=0;
 
     while (top > 0) {
-        GPUNode node = bvh_nodes[stack[--top]];
+        GPUNode node = tlas_nodes[stack[--top]];
         if (intersect_aabb(ro, inv_dir, node.bounds_min, node.bounds_max, best_t) >= 1e37) continue;
-
-        if (node.count > 0u) {
+        // Descend along the nearer child, pushing the farther one, until a
+        // leaf (or a node whose children both miss).
+        bool at_leaf = true;
+        while (node.count == 0u) {
+            int l = int(node.left_child), r = l + 1;
+            float tl = intersect_aabb(ro, inv_dir, tlas_nodes[l].bounds_min, tlas_nodes[l].bounds_max, best_t);
+            float tr = intersect_aabb(ro, inv_dir, tlas_nodes[r].bounds_min, tlas_nodes[r].bounds_max, best_t);
+            int next;
+            if (tl < 1e37 && tr < 1e37) {
+                if (tl <= tr) { stack[top++] = r; next = l; }
+                else          { stack[top++] = l; next = r; }
+            } else if (tl < 1e37) next = l;
+            else if (tr < 1e37) next = r;
+            else { at_leaf = false; break; }
+            node = tlas_nodes[next];
+        }
+        if (!at_leaf) continue;
+        {
             for (uint pi=node.left_child; pi<node.left_child+node.count; pi++) {
                 GPUPrimitive prim = primitives[pi];
                 float t; vec3 n; bool prim_hit = false;
@@ -324,17 +350,6 @@ bool traverse_scene(Ray ray, float max_t, out HitInfo hit) {
                     hit.normal = hit.front_face ? n : -n;
                 }
             }
-        } else {
-            // Push the farther child first so the nearer one is examined next, as on
-            // the CPU: a close hit found early lets best_t prune the rest of the tree.
-            int l = int(node.left_child), r = l + 1;
-            float tl = intersect_aabb(ro, inv_dir, bvh_nodes[l].bounds_min, bvh_nodes[l].bounds_max, best_t);
-            float tr = intersect_aabb(ro, inv_dir, bvh_nodes[r].bounds_min, bvh_nodes[r].bounds_max, best_t);
-            if (tl < 1e37 && tr < 1e37) {
-                if (tl <= tr) { stack[top++] = r; stack[top++] = l; }
-                else          { stack[top++] = l; stack[top++] = r; }
-            } else if (tl < 1e37) stack[top++] = l;
-            else if (tr < 1e37) stack[top++] = r;
         }
     }
     return found;
@@ -552,8 +567,10 @@ void main() {
             allow_emissive = true; // glass is specular: it may see emitters
         } else {
             // Opaque — direct lighting + ambient + scatter (mirrors CPU trace_ray)
-            vec3 direct = compute_direct(shadow_origin, hit.normal, seed);
-            direct *= mat.roughness * (1.0 - mat.metallic);
+            // Direct light reaches only the diffuse part of the surface: a mirror
+            // or a metal gets none, so it casts no shadow rays.
+            float diffuse_w = mat.roughness * (1.0 - mat.metallic);
+            vec3 direct = (diffuse_w > 0.0) ? compute_direct(shadow_origin, hit.normal, seed) * diffuse_w : vec3(0.0);
 
             vec3 ambient = sample_sky(hit.normal) * ambient_strength * mat.roughness;
 

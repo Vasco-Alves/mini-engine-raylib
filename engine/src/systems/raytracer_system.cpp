@@ -174,6 +174,7 @@ namespace me::systems {
 
 		// Delete SSBOs from VRAM
 		if (m_ssboNodes != 0) rlUnloadShaderBuffer(m_ssboNodes);
+		if (m_ssboBlasNodes != 0) rlUnloadShaderBuffer(m_ssboBlasNodes);
 		if (m_ssboTriangles != 0) rlUnloadShaderBuffer(m_ssboTriangles);
 		if (m_ssboMaterials != 0) rlUnloadShaderBuffer(m_ssboMaterials);
 		if (m_ssboPrimitives != 0) rlUnloadShaderBuffer(m_ssboPrimitives);
@@ -182,6 +183,7 @@ namespace me::systems {
 		if (m_ssboEmitters != 0) rlUnloadShaderBuffer(m_ssboEmitters);
 
 		m_ssboNodes = 0;
+		m_ssboBlasNodes = 0;
 		m_ssboTriangles = 0;
 		m_ssboMaterials = 0;
 		m_ssboPrimitives = 0;
@@ -189,9 +191,17 @@ namespace me::systems {
 		m_ssboDirLights = 0;
 		m_ssboEmitters = 0;
 
-		m_capNodes = m_capTriangles = m_capMaterials = m_capPrimitives = 0;
+		m_capNodes = m_capBlasNodes = m_capTriangles = m_capMaterials = m_capPrimitives = 0;
 		m_capPointLights = m_capDirLights = m_capEmitters = 0;
 		m_RealtimeBuilt = false;
+
+		// The model geometry left VRAM with its buffers: the next flatten
+		// rebuilds and uploads it.
+		m_BlasModels.clear();
+		m_BlasRoots.clear();
+		m_GPUBlasNodes.clear();
+		m_GPUTriangles.clear();
+		m_BlasDirty = true;
 
 		m_AccumulationBuffer.clear();
 		m_PixelData.clear();
@@ -912,12 +922,63 @@ namespace me::systems {
 		return h;
 	}
 
+	void RaytracerSystem::rebuild_model_geometry(me::Registry& registry) {
+		// The models the scene uses, as (handle, BVH address) — the address
+		// catches a model that was unloaded and loaded again under the same
+		// handle. Sorted, so a top-level rebuild that only reorders the
+		// entities doesn't count as a change.
+		std::vector<std::pair<uint32_t, const void*>> models;
+		for (auto [e, model] : registry.view<me::components::Model3DComponent>()) {
+			(void)e;
+			const auto* blas = me::assets::internal_get_model_bvh(model.model);
+			if (!blas || blas->m_nodes.empty()) continue;
+			models.push_back({ model.model.handle, blas });
+		}
+		// One entry per handle (the asset cache holds one model per handle).
+		std::sort(models.begin(), models.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+		models.erase(std::unique(models.begin(), models.end()), models.end());
+		if (models == m_BlasModels) return;
+
+		// Each model's BVH nodes and triangles, once, with its node and
+		// triangle indices shifted to where it lands in the shared arrays.
+		m_GPUBlasNodes.clear();
+		m_GPUTriangles.clear();
+		m_BlasRoots.clear();
+		for (const auto& [handle, ptr] : models) {
+			const auto* blas = static_cast<const me::raytracing::TriangleBVH*>(ptr);
+			const int root = static_cast<int>(m_GPUBlasNodes.size());
+			const uint32_t triangle_offset = static_cast<uint32_t>(m_GPUTriangles.size());
+			m_BlasRoots[handle] = root;
+
+			for (const auto& b_node : blas->m_nodes) {
+				me::render::gpu::GPUNode gb_node;
+				gb_node.bounds_min = b_node.bounds.min;
+				gb_node.bounds_max = b_node.bounds.max;
+				gb_node.count = b_node.triangle_count;
+				gb_node.left_child = b_node.is_leaf()
+					? b_node.first_triangle + triangle_offset           // into the shared triangle array
+					: b_node.left_child + static_cast<uint32_t>(root);  // into the shared node array
+				m_GPUBlasNodes.push_back(gb_node);
+			}
+			for (uint32_t j = 0; j < blas->m_triangle_indices.size(); ++j) {
+				const auto& tri = blas->m_triangles[blas->m_triangle_indices[j]];
+				me::render::gpu::GPUTriangle g_tri;
+				g_tri.v0 = tri.v0; g_tri.v1 = tri.v1; g_tri.v2 = tri.v2;
+				m_GPUTriangles.push_back(g_tri);
+			}
+		}
+		m_BlasModels = std::move(models);
+		m_BlasDirty = true;
+	}
+
 	void RaytracerSystem::flatten_scene(me::Registry& registry) {
 		m_GPUNodes.clear();
-		m_GPUTriangles.clear();
 		m_GPUMaterials.clear();
 		m_GPUPrimitives.clear();
 		m_GPUEmitters.clear();
+
+		// Model geometry stays as it is unless the set of models changed.
+		rebuild_model_geometry(registry);
 
 		if (m_BVH.m_nodes.empty()) return;
 
@@ -1021,39 +1082,11 @@ namespace me::systems {
 				else if (shape->type == me::components::Shape3DComponent::Plane) gpu_prim.type = 1;
 				else if (shape->type == me::components::Shape3DComponent::Cube) gpu_prim.type = 2;
 			} else if (model) {
+				// A model points at its geometry in the shared model buffers
+				// (rebuild_model_geometry); entities using the same model share it.
 				gpu_prim.type = 3;
-
-				// We hit a 3D model! We must copy its entire BVH tree and all its triangles 
-				// into our global GPU arrays, carefully shifting the pointers!
-				const auto* blas = me::assets::internal_get_model_bvh(model->model);
-				if (blas && !blas->m_nodes.empty()) {
-
-					gpu_prim.blas_root_index = static_cast<int>(m_GPUNodes.size()); // Record where this model starts
-					uint32_t triangle_offset = static_cast<uint32_t>(m_GPUTriangles.size());
-
-					// Flatten BLAS Nodes
-					for (const auto& b_node : blas->m_nodes) {
-						me::render::gpu::GPUNode gb_node;
-						gb_node.bounds_min = b_node.bounds.min;
-						gb_node.bounds_max = b_node.bounds.max;
-						gb_node.count = b_node.triangle_count;
-
-						if (b_node.is_leaf()) {
-							gb_node.left_child = b_node.first_triangle + triangle_offset; // Point to global triangle array
-						} else {
-							gb_node.left_child = b_node.left_child + gpu_prim.blas_root_index; // Point to global node array
-						}
-						m_GPUNodes.push_back(gb_node);
-					}
-
-					// Flatten BLAS Triangles
-					for (uint32_t j = 0; j < blas->m_triangle_indices.size(); ++j) {
-						const auto& tri = blas->m_triangles[blas->m_triangle_indices[j]];
-						me::render::gpu::GPUTriangle g_tri;
-						g_tri.v0 = tri.v0; g_tri.v1 = tri.v1; g_tri.v2 = tri.v2;
-						m_GPUTriangles.push_back(g_tri);
-					}
-				}
+				if (auto it = m_BlasRoots.find(model->model.handle); it != m_BlasRoots.end())
+					gpu_prim.blas_root_index = it->second;
 			}
 
 			m_GPUPrimitives.push_back(gpu_prim);
@@ -1093,7 +1126,7 @@ namespace me::systems {
 		// Flattening runs every frame in RT Play (and on every edit in Render
 		// mode) — only log when the scene's shape actually changed, or the
 		// console becomes an unreadable loop of identical lines.
-		std::string summary = std::to_string(m_GPUNodes.size()) + " Nodes, " +
+		std::string summary = std::to_string(m_GPUNodes.size()) + " + " + std::to_string(m_GPUBlasNodes.size()) + " (model) Nodes, " +
 			std::to_string(m_GPUTriangles.size()) + " Triangles, " +
 			std::to_string(m_GPUPrimitives.size()) + " Prims, " +
 			std::to_string(m_GPUPointLights.size()) + " PointLights, " +
@@ -1134,7 +1167,13 @@ namespace me::systems {
 			};
 
 		up(m_ssboNodes, m_capNodes, m_GPUNodes, &dn, sizeof(dn));
-		up(m_ssboTriangles, m_capTriangles, m_GPUTriangles, &dt, sizeof(dt));
+		// Model geometry: only when the set of models changed (or the buffers
+		// were freed) — it is most of the data, and it doesn't move.
+		if (m_BlasDirty || m_ssboBlasNodes == 0 || m_ssboTriangles == 0) {
+			up(m_ssboBlasNodes, m_capBlasNodes, m_GPUBlasNodes, &dn, sizeof(dn));
+			up(m_ssboTriangles, m_capTriangles, m_GPUTriangles, &dt, sizeof(dt));
+			m_BlasDirty = false;
+		}
 		up(m_ssboMaterials, m_capMaterials, m_GPUMaterials, &dm, sizeof(dm));
 		up(m_ssboPrimitives, m_capPrimitives, m_GPUPrimitives, &dp, sizeof(dp));
 		up(m_ssboPointLights, m_capPointLights, m_GPUPointLights, &dpl, sizeof(dpl));
@@ -1168,7 +1207,9 @@ namespace me::systems {
 		rlSetUniform(m_Loc.max_bounces, &max_b, RL_SHADER_UNIFORM_INT, 1);
 
 		// 2. Bind SSBOs (binding numbers must match the shader)
-		rlBindShaderBuffer(m_ssboNodes, 1);
+		// (GL 4.3 guarantees only 8 SSBO bindings, 0-7: the model BVHs take 0.)
+		rlBindShaderBuffer(m_ssboBlasNodes, 0);  // model BVHs
+		rlBindShaderBuffer(m_ssboNodes, 1);      // top-level BVH
 		rlBindShaderBuffer(m_ssboTriangles, 2);
 		rlBindShaderBuffer(m_ssboMaterials, 3);
 		rlBindShaderBuffer(m_ssboPrimitives, 4);

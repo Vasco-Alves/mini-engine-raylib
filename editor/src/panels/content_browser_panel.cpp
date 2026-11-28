@@ -58,18 +58,30 @@ namespace editor {
 			return { ICON_FA_FILE, col::text_dim, "File", "" };
 		}
 
-		struct Entry {
-			std::filesystem::path path;
-			std::string name;
-			bool is_dir;
-		};
-
 	} // namespace
 
 	void ContentBrowserPanel::set_project_path(const std::filesystem::path& path) {
 		m_ProjectPath = path;
 		m_CurrentDirectory = m_ProjectPath / "assets";
 		m_Selected.clear();
+	}
+
+	void ContentBrowserPanel::list_directory() {
+		// Folders first, then files, each alphabetically; dotfiles (the play
+		// snapshot, etc.) stay hidden.
+		std::error_code ec;
+		m_Entries.clear();
+		for (const auto& de : std::filesystem::directory_iterator(m_CurrentDirectory, ec)) {
+			std::string name = de.path().filename().string();
+			if (name.empty() || name[0] == '.') continue;
+			m_Entries.push_back({ de.path(), name, de.is_directory(ec) });
+		}
+		std::sort(m_Entries.begin(), m_Entries.end(), [](const Entry& a, const Entry& b) {
+			if (a.is_dir != b.is_dir) return a.is_dir;
+			return to_lower(a.name) < to_lower(b.name);
+		});
+		m_ListedDir = m_CurrentDirectory;
+		m_ListedAt = ImGui::GetTime();
 	}
 
 	void ContentBrowserPanel::on_imgui_render() {
@@ -81,18 +93,13 @@ namespace editor {
 
 		draw_header();
 
-		// Folders first, then files, each alphabetically; dotfiles (the play
-		// snapshot, etc.) stay hidden.
-		std::vector<Entry> entries;
-		for (const auto& de : std::filesystem::directory_iterator(m_CurrentDirectory, ec)) {
-			std::string name = de.path().filename().string();
-			if (name.empty() || name[0] == '.') continue;
-			entries.push_back({ de.path(), name, de.is_directory(ec) });
-		}
-		std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
-			if (a.is_dir != b.is_dir) return a.is_dir;
-			return to_lower(a.name) < to_lower(b.name);
-		});
+		// The listing is cached (reading the folder every frame was a directory
+		// walk per frame): it is read again on navigation, after the panel's own
+		// changes or an import (refresh()), and once a second for changes made
+		// outside the editor.
+		if (m_ListedDir != m_CurrentDirectory || m_ListedAt < 0.0 || ImGui::GetTime() - m_ListedAt > 1.0)
+			list_directory();
+		const std::vector<Entry>& entries = m_Entries;
 
 		ImGui::BeginChild("##ContentGrid");
 
@@ -334,6 +341,7 @@ namespace editor {
 
 		name_prompt("New Folder", &m_ShowNewFolderModal, "Folder name", [&]() {
 			me::fs::create_directory((m_CurrentDirectory / m_NewItemName).string());
+			refresh();
 		});
 
 		name_prompt("New Lua Script", &m_ShowNewScriptModal, "Script name", [&]() {
@@ -347,6 +355,7 @@ namespace editor {
 				"function update(entity, dt)\n\nend\n";
 
 			me::fs::write_text((m_CurrentDirectory / filename).string(), boilerplate);
+			refresh();
 		});
 
 		// --- Delete confirmation: it removes the files from disk ---
@@ -367,6 +376,7 @@ namespace editor {
 			if (confirm) {
 				me::fs::remove_all(m_PendingDelete.string());
 				if (m_Selected == m_PendingDelete) m_Selected.clear();
+				refresh();
 			}
 			if (confirm || cancel) {
 				m_PendingDelete.clear();

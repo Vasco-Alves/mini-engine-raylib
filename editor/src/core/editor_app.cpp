@@ -318,6 +318,7 @@ namespace editor {
 				}
 			}
 			UnloadDroppedFiles(dropped_files);
+			m_BrowserPanel.refresh(); // show the imported files right away
 		}
 
 		// Editor Camera Flying. Runs whenever the editor fly-cam owns the view:
@@ -361,6 +362,7 @@ namespace editor {
 		if (m_SceneState == SceneState::Render && !m_IsExporting) {
 			m_Raytracer.on_update(me::get_registry(), m_EditorCamera, m_EditorCameraTransform);
 		}
+		update_render_pacing();
 
 		// RT Play mode: one burst of path-traced samples per frame, rendered from
 		// the scene's active camera (the same view the raster play pass would use).
@@ -417,10 +419,132 @@ namespace editor {
 			}
 		}
 
-		// 1. Shadow pass — binds its own depth framebuffer, so it must run BEFORE the viewport texture is bound. 
-		// Skipped in Render mode (the path tracer owns the view and computes its own shadows).
-		if (m_SceneState != SceneState::Render)
-			me::render::render_shadows({ view_t->position.x, view_t->position.y, view_t->position.z });
+		// The path tracer's image replaces the raster view in Render mode and in
+		// RT Play: drawing the scene (and its shadow map) there would be thrown away.
+		const bool rt_view = (m_SceneState == SceneState::Render) ||
+			(m_SceneState == SceneState::Play && m_RaytracePlayMode);
+		if (!rt_view) draw_raster_view(view_t, view_c);
+
+		// 2. Render the UI
+		ClearBackground(BLACK);
+		rlImGuiBegin();
+		ImGuizmo::BeginFrame();
+
+		// ==========================================
+		// DEFERRED UI LAYOUT LOADING & SAVING
+		// ==========================================
+		// Layout files are saved/loaded by name so the same machinery serves the
+		// user's custom layout AND the automatic per-mode (Edit/Render) layouts.
+		if (!m_PendingLayoutSave.empty()) {
+			std::string path = me::vfs::resolve(m_PendingLayoutSave);
+			ImGui::SaveIniSettingsToDisk(path.c_str());
+			me::logger::info("Saved layout to: " + path);
+			ui::toast(ui::ToastKind::Success, "Layout saved");
+			m_PendingLayoutSave.clear();
+		}
+
+		if (!m_PendingLayoutLoad.empty()) {
+			std::string path = me::vfs::resolve(m_PendingLayoutLoad);
+			// A mode layout that was never saved simply keeps the current layout.
+			if (std::filesystem::exists(path)) {
+				ImGui::LoadIniSettingsFromDisk(path.c_str());
+				me::logger::info("Loaded layout from: " + path);
+			}
+			m_PendingLayoutLoad.clear();
+		}
+
+		if (!m_PendingLayoutLoadMem.empty()) {
+			// In-session stash from the mode we're returning to.
+			ImGui::LoadIniSettingsFromMemory(m_PendingLayoutLoadMem.c_str(), m_PendingLayoutLoadMem.size());
+			m_PendingLayoutLoadMem.clear();
+		}
+
+		ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport());
+
+		draw_menu_bar();
+		draw_toolbar();
+		draw_status_bar();
+
+		// --- Draw Panels (per-mode visibility; toggled in View > Panels) ---
+		PanelSet& panels = active_panels();
+
+		// The Hierarchy's "+" menu places new entities where the editor view looks.
+		m_HierarchyPanel.set_view(m_EditorCameraTransform.position, m_EditorCamera.target);
+		if (panels.hierarchy) m_HierarchyPanel.on_imgui_render(m_CommandHistory);
+		me::Entity selected_entity = m_HierarchyPanel.get_selected_entity();
+
+		// Keep orbit target in sync with whatever is selected
+		if (selected_entity.is_valid()) {
+			auto* t = selected_entity.try_get_component<me::components::TransformComponent>();
+			if (t) m_OrbitTarget = { t->position.x, t->position.y, t->position.z };
+		}
+
+		if (panels.inspector) m_InspectorPanel.on_imgui_render(selected_entity, m_HierarchyPanel.get_selection(), m_CommandHistory);
+		if (panels.browser) m_BrowserPanel.on_imgui_render();
+		if (panels.console) m_ConsolePanel.on_imgui_render();
+		if (panels.animation) {
+			m_AnimationPanel.on_imgui_render(m_Animation,
+				m_EditorCameraTransform, m_EditorCamera, m_Raytracer,
+				selected_entity,
+				m_SceneState == SceneState::Render,
+				m_CommandHistory,
+				[this]() { m_ShowAnimRenderModal = true; });
+		}
+
+		int active_gizmo = (m_SceneState == SceneState::Edit) ? m_GizmoType : -1;
+		bool is_rendering = (m_SceneState == SceneState::Render);
+		// The raytracer's output replaces the raster view in Render mode and in
+		// RT Play; passing nullptr shows the regular viewport texture.
+		bool show_rt_view = is_rendering || (m_SceneState == SceneState::Play && m_RaytracePlayMode);
+
+		m_ViewportPanel.on_imgui_render(
+			m_EditorCameraTransform,
+			m_EditorCamera,
+			selected_entity,
+			m_HierarchyPanel.selection_roots(),   // what a gizmo drag moves
+			active_gizmo,
+			m_CommandHistory,
+			show_rt_view ? m_Raytracer.get_texture() : nullptr,
+			is_rendering,                         // Pass the state boolean
+			m_SceneState == SceneState::Play,     // For the mode-colored frame
+			&m_Raytracer                          // For click-to-focus (DoF)
+		);
+
+		// ==========================================
+		// RAYTRACER SETTINGS WINDOW
+		// ==========================================
+		// Keep the raytracer sized to the viewport in Render mode (and RT Play) —
+		// independent of whether the settings window itself is visible. Skipped
+		// while exporting: the offline render owns the resolution then, and this
+		// tracker would stomp it back to viewport size (resetting accumulation
+		// and silently exporting at viewport resolution).
+		const bool rt_play_active = (m_SceneState == SceneState::Play && m_RaytracePlayMode);
+		if ((m_SceneState == SceneState::Render || rt_play_active) && !m_IsExporting) {
+			int new_w = (int)(m_ViewportPanel.get_bounds().x * m_Raytracer.resolution_scale);
+			int new_h = (int)(m_ViewportPanel.get_bounds().y * m_Raytracer.resolution_scale);
+			if (new_w < 1) new_w = 1;
+			if (new_h < 1) new_h = 1;
+			if (new_w != m_Raytracer.get_width() || new_h != m_Raytracer.get_height()) {
+				m_Raytracer.resize(new_w, new_h);
+			}
+		}
+
+		if ((m_SceneState == SceneState::Render || rt_play_active) && panels.raytracer_settings)
+			draw_raytracer_settings();
+
+		draw_overlays();
+		draw_modals();
+		ui::draw_toasts();
+
+		rlImGuiEnd();
+	}
+
+	// The rasterized viewport (Edit, and Play with the rasterizer): shadow map,
+	// scene, grid, editor gizmos and selection, into the viewport texture.
+	void EditorApp::draw_raster_view(const me::components::TransformComponent* view_t,
+		const me::components::CameraComponent* view_c) {
+		// 1. Shadow pass — binds its own depth framebuffer, so it must run BEFORE the viewport texture is bound.
+		me::render::render_shadows({ view_t->position.x, view_t->position.y, view_t->position.z });
 
 		// 2. Render the 3D World to the Viewport Texture
 		m_ViewportPanel.begin_render();
@@ -540,119 +664,6 @@ namespace editor {
 
 		EndMode3D();
 		m_ViewportPanel.end_render();
-
-		// 2. Render the UI
-		ClearBackground(BLACK);
-		rlImGuiBegin();
-		ImGuizmo::BeginFrame();
-
-		// ==========================================
-		// DEFERRED UI LAYOUT LOADING & SAVING
-		// ==========================================
-		// Layout files are saved/loaded by name so the same machinery serves the
-		// user's custom layout AND the automatic per-mode (Edit/Render) layouts.
-		if (!m_PendingLayoutSave.empty()) {
-			std::string path = me::vfs::resolve(m_PendingLayoutSave);
-			ImGui::SaveIniSettingsToDisk(path.c_str());
-			me::logger::info("Saved layout to: " + path);
-			ui::toast(ui::ToastKind::Success, "Layout saved");
-			m_PendingLayoutSave.clear();
-		}
-
-		if (!m_PendingLayoutLoad.empty()) {
-			std::string path = me::vfs::resolve(m_PendingLayoutLoad);
-			// A mode layout that was never saved simply keeps the current layout.
-			if (std::filesystem::exists(path)) {
-				ImGui::LoadIniSettingsFromDisk(path.c_str());
-				me::logger::info("Loaded layout from: " + path);
-			}
-			m_PendingLayoutLoad.clear();
-		}
-
-		if (!m_PendingLayoutLoadMem.empty()) {
-			// In-session stash from the mode we're returning to.
-			ImGui::LoadIniSettingsFromMemory(m_PendingLayoutLoadMem.c_str(), m_PendingLayoutLoadMem.size());
-			m_PendingLayoutLoadMem.clear();
-		}
-
-		ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport());
-
-		draw_menu_bar();
-		draw_toolbar();
-		draw_status_bar();
-
-		// --- Draw Panels (per-mode visibility; toggled in View > Panels) ---
-		PanelSet& panels = active_panels();
-
-		// The Hierarchy's "+" menu places new entities where the editor view looks.
-		m_HierarchyPanel.set_view(m_EditorCameraTransform.position, m_EditorCamera.target);
-		if (panels.hierarchy) m_HierarchyPanel.on_imgui_render(m_CommandHistory);
-		me::Entity selected_entity = m_HierarchyPanel.get_selected_entity();
-
-		// Keep orbit target in sync with whatever is selected
-		if (selected_entity.is_valid()) {
-			auto* t = selected_entity.try_get_component<me::components::TransformComponent>();
-			if (t) m_OrbitTarget = { t->position.x, t->position.y, t->position.z };
-		}
-
-		if (panels.inspector) m_InspectorPanel.on_imgui_render(selected_entity, m_HierarchyPanel.get_selection(), m_CommandHistory);
-		if (panels.browser) m_BrowserPanel.on_imgui_render();
-		if (panels.console) m_ConsolePanel.on_imgui_render();
-		if (panels.animation) {
-			m_AnimationPanel.on_imgui_render(m_Animation,
-				m_EditorCameraTransform, m_EditorCamera, m_Raytracer,
-				selected_entity,
-				m_SceneState == SceneState::Render,
-				m_CommandHistory,
-				[this]() { m_ShowAnimRenderModal = true; });
-		}
-
-		int active_gizmo = (m_SceneState == SceneState::Edit) ? m_GizmoType : -1;
-		bool is_rendering = (m_SceneState == SceneState::Render);
-		// The raytracer's output replaces the raster view in Render mode and in
-		// RT Play; passing nullptr shows the regular viewport texture.
-		bool show_rt_view = is_rendering || (m_SceneState == SceneState::Play && m_RaytracePlayMode);
-
-		m_ViewportPanel.on_imgui_render(
-			m_EditorCameraTransform,
-			m_EditorCamera,
-			selected_entity,
-			m_HierarchyPanel.selection_roots(),   // what a gizmo drag moves
-			active_gizmo,
-			m_CommandHistory,
-			show_rt_view ? m_Raytracer.get_texture() : nullptr,
-			is_rendering,                         // Pass the state boolean
-			m_SceneState == SceneState::Play,     // For the mode-colored frame
-			&m_Raytracer                          // For click-to-focus (DoF)
-		);
-
-		// ==========================================
-		// RAYTRACER SETTINGS WINDOW
-		// ==========================================
-		// Keep the raytracer sized to the viewport in Render mode (and RT Play) —
-		// independent of whether the settings window itself is visible. Skipped
-		// while exporting: the offline render owns the resolution then, and this
-		// tracker would stomp it back to viewport size (resetting accumulation
-		// and silently exporting at viewport resolution).
-		const bool rt_play_active = (m_SceneState == SceneState::Play && m_RaytracePlayMode);
-		if ((m_SceneState == SceneState::Render || rt_play_active) && !m_IsExporting) {
-			int new_w = (int)(m_ViewportPanel.get_bounds().x * m_Raytracer.resolution_scale);
-			int new_h = (int)(m_ViewportPanel.get_bounds().y * m_Raytracer.resolution_scale);
-			if (new_w < 1) new_w = 1;
-			if (new_h < 1) new_h = 1;
-			if (new_w != m_Raytracer.get_width() || new_h != m_Raytracer.get_height()) {
-				m_Raytracer.resize(new_w, new_h);
-			}
-		}
-
-		if ((m_SceneState == SceneState::Render || rt_play_active) && panels.raytracer_settings)
-			draw_raytracer_settings();
-
-		draw_overlays();
-		draw_modals();
-		ui::draw_toasts();
-
-		rlImGuiEnd();
 	}
 
 	void EditorApp::poll_shortcuts() {
@@ -1006,13 +1017,26 @@ namespace editor {
 	}
 
 	void EditorApp::apply_frame_pacing() {
-		if (m_SceneState == SceneState::Render) {
+		if (m_SceneState == SceneState::Render && !m_RenderIdle) {
 			me::set_target_fps(0); // uncapped — accumulate samples as fast as possible
 		} else {
 			int refresh = GetMonitorRefreshRate(GetCurrentMonitor());
 			me::set_target_fps(refresh > 0 ? refresh : 60);
 			// me::set_target_fps(0); // Uncapped edit mode: enable only to measure raw viewport FPS (stress tests)
 		}
+	}
+
+	// Render mode runs uncapped while samples accumulate. Once the preview has
+	// all of them the path tracer rests, and the editor drops back to the
+	// monitor's rate instead of redrawing an unchanged image as fast as it can.
+	// Any change that restarts the accumulation (a camera move, an edit) lifts
+	// the cap again on the next frame.
+	void EditorApp::update_render_pacing() {
+		const bool idle = m_SceneState == SceneState::Render && !m_IsExporting &&
+			m_Raytracer.accumulate && m_Raytracer.get_sample_count() >= m_Raytracer.preview_samples;
+		if (idle == m_RenderIdle) return;
+		m_RenderIdle = idle;
+		apply_frame_pacing();
 	}
 
 	void EditorApp::open_scene(const std::string& vfs_path) {

@@ -5,8 +5,11 @@
 #include <mini-engine-raylib/ecs/components.hpp>
 #include <mini-engine-raylib/render/bvh.hpp>
 #include <mini-engine-raylib/render/gpu_types.hpp>
-#include <vector>
+#include <cstdint>
 #include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace me::systems {
 
@@ -227,14 +230,28 @@ namespace me::systems {
 
 		// --- The GPU Flattener ---
 		void flatten_scene(me::Registry& registry);
+		// Rebuilds m_GPUBlasNodes / m_GPUTriangles when the set of models in the
+		// scene changed since the last call; otherwise leaves them (and the GPU
+		// copies) alone.
+		void rebuild_model_geometry(me::Registry& registry);
 		void upload_to_gpu();
 
 		// Last logged flatten stats — flattening is per-frame in RT Play, so the
 		// stats only get logged when they change.
 		std::string m_LastFlattenSummary;
 
+		// Top-level BVH over the scene's entities: rebuilt with every flatten.
 		std::vector<me::render::gpu::GPUNode>       m_GPUNodes;
+
+		// Model geometry (every model's BVH nodes and triangles, once per model
+		// however many entities use it), kept on the GPU between flattens: it
+		// only changes when the set of models in the scene does, so RT Play no
+		// longer copies and uploads every triangle each frame something moves.
+		std::vector<me::render::gpu::GPUNode>       m_GPUBlasNodes;
 		std::vector<me::render::gpu::GPUTriangle>   m_GPUTriangles;
+		std::vector<std::pair<uint32_t, const void*>> m_BlasModels; // (handle, BVH address), sorted
+		std::unordered_map<uint32_t, int>           m_BlasRoots;  // model handle -> root in m_GPUBlasNodes
+		bool m_BlasDirty = true;                                   // the model buffers need an upload
 		std::vector<me::render::gpu::GPUMaterial>   m_GPUMaterials;
 		std::vector<me::render::gpu::GPUPrimitive>  m_GPUPrimitives;
 		std::vector<me::render::gpu::GPUPointLight> m_GPUPointLights;
@@ -243,6 +260,7 @@ namespace me::systems {
 
 		// --- SSBO IDs (VRAM Pointers) ---
 		unsigned int m_ssboNodes = 0;
+		unsigned int m_ssboBlasNodes = 0;
 		unsigned int m_ssboTriangles = 0;
 		unsigned int m_ssboMaterials = 0;
 		unsigned int m_ssboPrimitives = 0;
@@ -255,6 +273,7 @@ namespace me::systems {
 		// it must grow — avoiding a VRAM free+alloc for all seven buffers every
 		// frame (which is what RT Play used to do).
 		unsigned int m_capNodes = 0;
+		unsigned int m_capBlasNodes = 0;
 		unsigned int m_capTriangles = 0;
 		unsigned int m_capMaterials = 0;
 		unsigned int m_capPrimitives = 0;

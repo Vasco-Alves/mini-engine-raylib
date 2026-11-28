@@ -46,6 +46,8 @@ namespace editor {
 
 		// --- Sub-Systems ---
 		void poll_shortcuts();
+		void draw_raster_view(const me::components::TransformComponent* view_t,
+			const me::components::CameraComponent* view_c);
 		void draw_menu_bar();
 		void draw_toolbar();
 		void draw_status_bar();
@@ -63,8 +65,11 @@ namespace editor {
 		void exit_render_mode();
 
 		// Caps the frame rate to the monitor refresh in Edit/Play (no point
-		// rendering the UI faster), uncaps it in Render (every frame = a sample).
+		// rendering the UI faster), uncaps it in Render (every frame = a sample)
+		// until the preview has all its samples.
 		void apply_frame_pacing();
+		void update_render_pacing();
+		bool m_RenderIdle = false; // Render mode with a converged preview
 
 		// Swaps dock layouts when crossing Edit <-> Render (Play shares Edit's).
 		void switch_mode_layout(SceneState from, SceneState to);

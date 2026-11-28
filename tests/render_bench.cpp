@@ -20,6 +20,9 @@
 //                        of path tracing; --no-shadows drops the shadow pass
 //     --frames N         rasterizer only: time N frames after a short warm-up and
 //                        report ms/frame (default 1, a single cold frame)
+//     --rebuilds N       after the first build, rebuild the BVH and the GPU buffers
+//                        N more times and report ms per rebuild: what RT Play pays
+//                        each frame something in the scene moves
 //     --seed N           salt the random streams (default 0). Renders with
 //                        different seeds are independent: render a reference with
 //                        one seed and the images you compare to it with another,
@@ -76,7 +79,7 @@ namespace {
 			"       [--backend cpu|gpu] [--exposure X] [--sky X] [--ambient X] [--no-gi]\n"
 			"       [--no-soft-shadows] [--no-reflections] [--no-refraction] [--game DIR]\n"
 			"       [--aperture X] [--focus D] [--camera X Y Z TX TY TZ [FOV]]\n"
-			"       [--rasterizer [--no-shadows] [--frames N]] [--seed N]\n");
+			"       [--rasterizer [--no-shadows] [--frames N]] [--rebuilds N] [--seed N]\n");
 	}
 
 	double ms_since(Clock::time_point t0) {
@@ -97,6 +100,7 @@ int main(int argc, char** argv) {
 	bool gi = true, soft = true, refl = true, refr = true;
 	bool rasterizer = false, shadows = true;
 	int frames = 1;
+	int rebuilds = 0;
 	unsigned int seed = 0;
 	std::string game_dir;
 
@@ -131,6 +135,7 @@ int main(int argc, char** argv) {
 		else if (!std::strcmp(a, "--rasterizer")) rasterizer = true;
 		else if (!std::strcmp(a, "--no-shadows")) shadows = false;
 		else if (!std::strcmp(a, "--frames")) frames = std::atoi(next());
+		else if (!std::strcmp(a, "--rebuilds")) rebuilds = std::atoi(next());
 		else if (!std::strcmp(a, "--seed")) seed = (unsigned int)std::strtoul(next(), nullptr, 10);
 		else if (!std::strcmp(a, "--game")) game_dir = next();
 		else { usage(); return 2; }
@@ -223,6 +228,13 @@ int main(int argc, char** argv) {
 	rt.reset_accumulation(&me::get_registry()); // BVH + GPU buffers
 	double build_ms = ms_since(t_build);
 
+	double rebuild_ms = 0.0;
+	if (rebuilds > 0) {
+		auto t_rebuild = Clock::now();
+		for (int i = 0; i < rebuilds; ++i) rt.reset_accumulation(&me::get_registry());
+		rebuild_ms = ms_since(t_rebuild) / rebuilds;
+	}
+
 	auto t0 = Clock::now();
 	while (rt.get_sample_count() < samples)
 		rt.on_update(me::get_registry(), camera, camera_transform);
@@ -235,6 +247,7 @@ int main(int argc, char** argv) {
 	double render_ms = ms_since(t0);
 	rt.export_to_png(out);
 
+	if (rebuilds > 0) std::printf("rebuild %.3f ms (mean of %d)\n", rebuild_ms, rebuilds);
 	std::printf("%s | %dx%d | %d spp | %d bounces | %s | GI %s | build %.1f ms | "
 		"render %.1f ms | %.3f ms/sample\n",
 		out.c_str(), width, height, rt.get_sample_count(), bounces,
