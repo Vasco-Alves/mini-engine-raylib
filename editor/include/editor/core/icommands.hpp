@@ -52,6 +52,30 @@ namespace editor {
     };
 
     // =========================================================================
+    // BATCH — several commands as one undo step (an edit applied to every
+    // selected entity). Undo runs them in reverse order.
+    // =========================================================================
+    class BatchCommand : public ICommand {
+    public:
+        void add(std::unique_ptr<ICommand> command) {
+            if (command) m_Commands.push_back(std::move(command));
+        }
+        bool empty() const { return m_Commands.empty(); }
+        size_t size() const { return m_Commands.size(); }
+
+        void Execute() override {
+            for (auto& c : m_Commands) c->Execute();
+        }
+
+        void Undo() override {
+            for (auto it = m_Commands.rbegin(); it != m_Commands.rend(); ++it) (*it)->Undo();
+        }
+
+    private:
+        std::vector<std::unique_ptr<ICommand>> m_Commands;
+    };
+
+    // =========================================================================
     // COMMAND HISTORY MANAGER
     // =========================================================================
     class CommandHistory {

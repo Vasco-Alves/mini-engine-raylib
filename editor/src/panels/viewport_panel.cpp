@@ -15,8 +15,59 @@
 #include <cfloat>
 #include <cmath>
 #include <filesystem>
+#include <utility>
+#include <vector>
 
 namespace editor {
+
+	namespace {
+
+		// Writes a gizmo result (an entity's new LOCAL matrix) into its transform,
+		// only the parts the tool changes. `follow_pivot` is for the other
+		// selected entities, which turn and scale around the active entity's
+		// pivot, so rotating or scaling moves them too.
+		void apply_gizmo(me::components::TransformComponent& t, const Matrix& local, int gizmo_type, bool follow_pivot) {
+			const Vector3 position = { local.m12, local.m13, local.m14 };
+
+			if (gizmo_type == ImGuizmo::TRANSLATE) {
+				t.position = position;
+			} else if (gizmo_type == ImGuizmo::ROTATE) {
+				Vector3 right = { local.m0, local.m4, local.m8 };
+				Vector3 up = { local.m1, local.m5, local.m9 };
+				Vector3 forward = { local.m2, local.m6, local.m10 };
+
+				float sx = Vector3Length(right);
+				float sy = Vector3Length(up);
+				float sz = Vector3Length(forward);
+
+				Matrix rotMat = local;
+				if (sx > 0) { rotMat.m0 /= sx; rotMat.m4 /= sx; rotMat.m8 /= sx; }
+				if (sy > 0) { rotMat.m1 /= sy; rotMat.m5 /= sy; rotMat.m9 /= sy; }
+				if (sz > 0) { rotMat.m2 /= sz; rotMat.m6 /= sz; rotMat.m10 /= sz; }
+
+				t.rotation_quat = QuaternionNormalize(QuaternionFromMatrix(rotMat));
+				Vector3 euler = QuaternionToEuler(t.rotation_quat);
+				t.rotation = { euler.x * RAD2DEG, euler.y * RAD2DEG, euler.z * RAD2DEG };
+				if (follow_pivot) t.position = position;
+			} else if (gizmo_type == ImGuizmo::SCALE) {
+				Vector3 right = { local.m0, local.m4, local.m8 };
+				Vector3 up = { local.m1, local.m5, local.m9 };
+				Vector3 forward = { local.m2, local.m6, local.m10 };
+
+				float lx = Vector3Length(right);
+				float ly = Vector3Length(up);
+				float lz = Vector3Length(forward);
+
+				t.scale = {
+					lx > 0.0001f ? lx : t.scale.x,
+					ly > 0.0001f ? ly : t.scale.y,
+					lz > 0.0001f ? lz : t.scale.z
+				};
+				t.position = position;
+			}
+		}
+
+	} // namespace
 
 	void ViewportPanel::on_start() {
 		m_Texture = LoadRenderTexture((int)m_Bounds.x, (int)m_Bounds.y);
@@ -106,7 +157,7 @@ namespace editor {
 		}
 	}
 
-	void ViewportPanel::on_imgui_render(me::components::TransformComponent& cam_transform, me::components::CameraComponent& camera, me::Entity selected_entity, int gizmo_type, editor::CommandHistory& command_history, Texture2D* raytraced_texture, bool is_render_mode, bool is_play_mode, me::systems::RaytracerSystem* raytracer) {
+	void ViewportPanel::on_imgui_render(me::components::TransformComponent& cam_transform, me::components::CameraComponent& camera, me::Entity selected_entity, const std::vector<me::entity::entity_id>& selection_roots, int gizmo_type, editor::CommandHistory& command_history, Texture2D* raytraced_texture, bool is_render_mode, bool is_play_mode, me::systems::RaytracerSystem* raytracer) {
 		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2{ 0, 0 });
 		ImGui::Begin("Scene View");
 
@@ -181,78 +232,57 @@ namespace editor {
 					float snap[3] = { snap_value, snap_value, snap_value };
 
 					// --- UNDO / REDO TRACKING ---
+					// The gizmo sits on the active entity; the rest of the selection
+					// (`selection_roots`: no selected ancestor, since descendants
+					// follow their parents) takes the same world-space change. The
+					// whole drag is one undo step.
 					static bool was_using_gizmo = false;
-					static me::components::TransformComponent start_state;
+					static std::vector<std::pair<me::Entity, me::components::TransformComponent>> start_states;
 
 					ImGuizmo::Manipulate((float*)&viewGL, (float*)&projGL, (ImGuizmo::OPERATION)gizmo_type, ImGuizmo::LOCAL, transform_matrix, nullptr, snap_active ? snap : nullptr);
 
+					auto& reg = me::get_registry();
 					if (ImGuizmo::IsUsing()) {
 						if (!was_using_gizmo) {
-							// User JUST clicked the gizmo. Record the state!
-							start_state = *t;
+							// User JUST clicked the gizmo: record where everything starts.
+							start_states.clear();
+							for (auto e : selection_roots)
+								if (auto* mt = reg.try_get_component<me::components::TransformComponent>(e))
+									start_states.push_back({ reg.get_entity(e), *mt });
 							was_using_gizmo = true;
 						}
 
 						Matrix modifiedWorldGL;
 						for (int i = 0; i < 16; i++) ((float*)&modifiedWorldGL)[i] = transform_matrix[i];
-						Matrix modifiedWorld = MatrixTranspose(modifiedWorldGL);
+						const Matrix modifiedWorld = MatrixTranspose(modifiedWorldGL);
 
-						Matrix finalLocalMat = modifiedWorld;
-						if (t->parent != me::entity::null) {
-							auto* parent_t = me::get_registry().try_get_component<me::components::TransformComponent>(t->parent);
-							if (parent_t) {
-								Matrix invParent = MatrixInvert(parent_t->model_matrix);
-								finalLocalMat = MatrixMultiply(modifiedWorld, invParent);
-							}
+						// This frame's change, applied after an entity's world matrix:
+						// into the active entity's old frame, out through its new one.
+						const Matrix delta = MatrixMultiply(MatrixInvert(t->model_matrix), modifiedWorld);
+
+						for (auto e : selection_roots) {
+							auto* mt = reg.try_get_component<me::components::TransformComponent>(e);
+							if (!mt) continue;
+							const bool is_active = (e == selected_entity.get_id());
+							const Matrix world = is_active ? modifiedWorld : MatrixMultiply(mt->model_matrix, delta);
+
+							Matrix local = world;
+							if (mt->parent != me::entity::null)
+								if (auto* parent_t = reg.try_get_component<me::components::TransformComponent>(mt->parent))
+									local = MatrixMultiply(world, MatrixInvert(parent_t->model_matrix));
+							apply_gizmo(*mt, local, gizmo_type, /*follow_pivot*/ !is_active);
 						}
-
-						if (gizmo_type == ImGuizmo::TRANSLATE) {
-							t->position = { finalLocalMat.m12, finalLocalMat.m13, finalLocalMat.m14 };
-						} else if (gizmo_type == ImGuizmo::ROTATE) {
-							Vector3 right = { finalLocalMat.m0, finalLocalMat.m4, finalLocalMat.m8 };
-							Vector3 up = { finalLocalMat.m1, finalLocalMat.m5, finalLocalMat.m9 };
-							Vector3 forward = { finalLocalMat.m2, finalLocalMat.m6, finalLocalMat.m10 };
-
-							float sx = Vector3Length(right);
-							float sy = Vector3Length(up);
-							float sz = Vector3Length(forward);
-
-							Matrix rotMat = finalLocalMat;
-							if (sx > 0) { rotMat.m0 /= sx; rotMat.m4 /= sx; rotMat.m8 /= sx; }
-							if (sy > 0) { rotMat.m1 /= sy; rotMat.m5 /= sy; rotMat.m9 /= sy; }
-							if (sz > 0) { rotMat.m2 /= sz; rotMat.m6 /= sz; rotMat.m10 /= sz; }
-
-							t->rotation_quat = QuaternionNormalize(QuaternionFromMatrix(rotMat));
-							Vector3 euler = QuaternionToEuler(t->rotation_quat);
-							t->rotation = { euler.x * RAD2DEG, euler.y * RAD2DEG, euler.z * RAD2DEG };
-
-						} else if (gizmo_type == ImGuizmo::SCALE) {
-							Vector3 right = { finalLocalMat.m0, finalLocalMat.m4, finalLocalMat.m8 };
-							Vector3 up = { finalLocalMat.m1, finalLocalMat.m5, finalLocalMat.m9 };
-							Vector3 forward = { finalLocalMat.m2, finalLocalMat.m6, finalLocalMat.m10 };
-
-							float lx = Vector3Length(right);
-							float ly = Vector3Length(up);
-							float lz = Vector3Length(forward);
-
-							t->scale = {
-								lx > 0.0001f ? lx : t->scale.x,
-								ly > 0.0001f ? ly : t->scale.y,
-								lz > 0.0001f ? lz : t->scale.z
-							};
-							t->position = { finalLocalMat.m12, finalLocalMat.m13, finalLocalMat.m14 };
+					} else if (was_using_gizmo) {
+						// User JUST released the mouse: push what moved.
+						was_using_gizmo = false;
+						auto batch = std::make_unique<editor::BatchCommand>();
+						for (auto& [entity, start] : start_states) {
+							if (!entity.is_valid() || !entity.has_component<me::components::TransformComponent>()) continue;
+							batch->add(std::make_unique<editor::ModifyComponentCommand<me::components::TransformComponent>>(
+								entity, start, entity.get_component<me::components::TransformComponent>()));
 						}
-					} else {
-						if (was_using_gizmo) {
-							// User JUST released the mouse. Push the command!
-							was_using_gizmo = false;
-
-							// Create and push the command to history
-							auto cmd = std::make_unique<editor::ModifyComponentCommand<me::components::TransformComponent>>(
-								selected_entity, start_state, *t
-							);
-							command_history.AddCommand(std::move(cmd));
-						}
+						if (!batch->empty()) command_history.AddCommand(std::move(batch));
+						start_states.clear();
 					}
 				}
 			}
@@ -297,7 +327,15 @@ namespace editor {
 							}
 						}
 					}
-					me::get_event_bus().publish<me::events::EntitySelectedEvent>(hit_entity);
+					// Ctrl or Shift+click adds the object to the selection or
+					// removes it (clicking empty space then keeps the selection).
+					const ImGuiIO& io = ImGui::GetIO();
+					if (io.KeyCtrl || io.KeyShift) {
+						if (hit_entity != me::entity::null)
+							me::get_event_bus().publish<me::events::EntitySelectedEvent>(hit_entity, true);
+					} else {
+						me::get_event_bus().publish<me::events::EntitySelectedEvent>(hit_entity);
+					}
 				}
 			}
 

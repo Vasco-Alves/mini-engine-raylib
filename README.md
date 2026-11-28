@@ -127,8 +127,11 @@ Launch `MiniEngine`. On first start you get the **Project Hub** — create a new
 | Focus selected | **F** |
 | Gizmo: none / move / rotate / scale | **Q / W / R / S** (hold **Ctrl** to snap) |
 | Select | Left-click an object in the viewport |
+| Add to / remove from the selection | **Ctrl+click** in the viewport or the hierarchy |
+| Select a range / everything | **Shift+click** in the hierarchy / **Ctrl+A** |
 | Rename | **F2** or double-click in the hierarchy |
-| Duplicate / delete | **Ctrl+D** / **Delete** |
+| Duplicate / delete (all selected) | **Ctrl+D** / **Delete** |
+| Copy / paste a component | Its **⋮** button, or right-click its header |
 | Undo / redo | **Ctrl+Z** / **Ctrl+Y** (or **Ctrl+Shift+Z**) |
 | Save / Save As / new scene | **Ctrl+S** / **Ctrl+Shift+S** / **Ctrl+N** |
 | Play / stop | **Ctrl+P** (or the toolbar) |

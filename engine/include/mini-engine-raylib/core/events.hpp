@@ -49,7 +49,8 @@ namespace me {
 		class EntitySelectedEvent : public Event {
 		public:
 			uint32_t entity_id; // me::entity::null (0) means deselect
-			EntitySelectedEvent(uint32_t id) : entity_id(id) {}
+			bool toggle;        // add it to the selection, or remove it (Ctrl/Shift+click), instead of selecting only it
+			EntitySelectedEvent(uint32_t id, bool toggle_selection = false) : entity_id(id), toggle(toggle_selection) {}
 		};
 
 		// Engine Core State Events (For Physics/Lua)

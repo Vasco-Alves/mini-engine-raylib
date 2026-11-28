@@ -330,10 +330,12 @@ namespace editor::ui {
 	}
 
 	bool header_button(const char* icon, const char* tip, bool danger) {
-		const ImVec2 hmin = ImGui::GetItemRectMin();
-		const ImVec2 hmax = ImGui::GetItemRectMax();
+		return header_button(icon, tip, danger, ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), 0);
+	}
+
+	bool header_button(const char* icon, const char* tip, bool danger, ImVec2 hmin, ImVec2 hmax, int slot) {
 		const float size = (hmax.y - hmin.y) - 4.0f;
-		const ImVec2 pos(hmax.x - size - 3.0f, hmin.y + 2.0f);
+		const ImVec2 pos(hmax.x - (size + 3.0f) * (float)(slot + 1), hmin.y + 2.0f);
 
 		ImGui::SameLine();
 		ImGui::SetCursorScreenPos(pos);

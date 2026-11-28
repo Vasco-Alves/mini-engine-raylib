@@ -3,6 +3,8 @@
 #include <mini-ecs/entity.hpp>
 #include "editor/core/icommands.hpp"
 
+#include <vector>
+
 namespace editor {
 
 	// Renders the Inspector window for the selected entity. The per-component
@@ -12,7 +14,10 @@ namespace editor {
 	class InspectorPanel {
 	public:
 		InspectorPanel() = default;
-		void on_imgui_render(me::Entity selected_entity, editor::CommandHistory& command_history);
+		// `selected_entity` is the active entity, whose fields are shown;
+		// `selection` is everything selected, for pasting a component onto all.
+		void on_imgui_render(me::Entity selected_entity, const std::vector<me::entity::entity_id>& selection,
+			editor::CommandHistory& command_history);
 	};
 
 } // namespace editor

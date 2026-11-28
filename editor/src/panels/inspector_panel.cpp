@@ -1,6 +1,7 @@
 #include "editor/panels/inspector_panel.hpp"
 #include "editor/core/entity_commands.hpp"
 #include "editor/ui/entity_icon.hpp"
+#include "editor/ui/toast.hpp"
 #include "editor/ui/ui.hpp"
 
 #include <mini-engine-raylib/core/engine.hpp>
@@ -17,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <filesystem>
@@ -46,15 +48,131 @@ namespace editor {
 			return std::filesystem::path(path).filename().string();
 		}
 
-		// RAII collapsible component section: a neutral header with an icon and
-		// a trash button. The destructor always balances the ID stack, so
-		// removing a component mid-draw can't leave it unbalanced.
+		// =================================================================
+		// COMPONENT CLIPBOARD — Copy / Paste Values in a component's menu
+		// =================================================================
+
+		struct ComponentClipboard {
+			std::string meta;    // registry name ("" = empty)
+			std::string label;   // for menus and notices
+			me::ecs::json data;  // the component, as the registry saves it
+			// Transform pastes position, rotation and scale only: replacing the
+			// whole component would drop its hierarchy links.
+			me::components::TransformComponent transform;
+		};
+		ComponentClipboard s_Clipboard;
+
+		// The selection while the Inspector draws: paste targets.
+		const std::vector<me::entity::entity_id>* s_Selection = nullptr;
+
+		// A paste a menu asked for, run once the panel has drawn: replacing a
+		// component mid-draw would move the storage the widgets below still
+		// point into.
+		struct PendingPaste {
+			std::vector<me::entity::entity_id> targets;
+			bool only_missing = false; // add where absent, leave the rest
+		};
+		std::optional<PendingPaste> s_PendingPaste;
+
+		// Every selected entity when `entity` is part of a multi-selection,
+		// otherwise just `entity`.
+		std::vector<me::entity::entity_id> paste_targets(me::Entity entity) {
+			auto& reg = me::get_registry();
+			const auto id = entity.get_id();
+			if (s_Selection && s_Selection->size() > 1 &&
+				std::find(s_Selection->begin(), s_Selection->end(), id) != s_Selection->end()) {
+				std::vector<me::entity::entity_id> targets;
+				for (auto e : *s_Selection)
+					if (reg.is_alive(e)) targets.push_back(e);
+				return targets;
+			}
+			return { id };
+		}
+
+		void copy_component(me::Entity entity, const char* meta_name, const char* label) {
+			auto& reg = me::get_registry();
+			const auto* meta = me::ecs::find(meta_name);
+			if (!meta || !meta->has(reg, entity.get_id())) return;
+			s_Clipboard.meta = meta_name;
+			s_Clipboard.label = label;
+			s_Clipboard.data = meta->save(reg, entity.get_id());
+			if (auto* t = entity.try_get_component<me::components::TransformComponent>()) s_Clipboard.transform = *t;
+			ui::toast(ui::ToastKind::Info, std::string("Copied ") + label);
+		}
+
+		// One undo step for all targets: added where missing, replaced where
+		// present (unless `only_missing`).
+		void run_pending_paste(editor::CommandHistory& history) {
+			if (!s_PendingPaste) return;
+			const PendingPaste request = std::move(*s_PendingPaste);
+			s_PendingPaste.reset();
+
+			auto& reg = me::get_registry();
+			const auto* meta = me::ecs::find(s_Clipboard.meta);
+			if (!meta) return;
+
+			auto batch = std::make_unique<editor::BatchCommand>();
+			for (auto id : request.targets) {
+				if (!reg.is_alive(id)) continue;
+				if (request.only_missing && meta->has(reg, id)) continue;
+				if (s_Clipboard.meta == "Transform") {
+					auto* t = reg.try_get_component<me::components::TransformComponent>(id);
+					if (!t) continue;
+					me::components::TransformComponent after = *t;
+					after.position = s_Clipboard.transform.position;
+					after.rotation = s_Clipboard.transform.rotation;
+					after.rotation_quat = s_Clipboard.transform.rotation_quat;
+					after.scale = s_Clipboard.transform.scale;
+					batch->add(std::make_unique<editor::ModifyComponentCommand<me::components::TransformComponent>>(
+						reg.get_entity(id), *t, after));
+				} else {
+					batch->add(std::make_unique<editor::ReplaceComponentCommand>(reg, id, s_Clipboard.meta, s_Clipboard.data));
+				}
+			}
+			if (batch->empty()) return;
+			const size_t n = batch->size();
+			history.AddCommand(std::move(batch));
+			ui::toast(ui::ToastKind::Success, n == 1 ? "Pasted " + s_Clipboard.label
+				: "Pasted " + s_Clipboard.label + " to " + std::to_string(n) + " entities");
+		}
+
+		// RAII collapsible component section: a neutral header with an icon, a
+		// trash button and a menu (the "..." button or a right-click: Copy,
+		// Paste Values, Remove). The destructor always balances the ID stack,
+		// so removing a component mid-draw can't leave it unbalanced.
 		class ComponentSection {
 		public:
-			ComponentSection(const char* id, const char* icon, const char* label, bool removable = true) {
-				ImGui::PushID(id);
+			// `meta` is the component's registry name (copy, paste, ImGui id).
+			ComponentSection(me::Entity entity, const char* meta, const char* icon, const char* label, bool removable = true) {
+				ImGui::PushID(meta);
 				m_Opened = ui::section_header("##Header", icon, label);
-				if (removable) m_Remove = ui::header_button(ICON_FA_TRASH_CAN, "Remove component", true);
+				const ImVec2 hmin = ImGui::GetItemRectMin();
+				const ImVec2 hmax = ImGui::GetItemRectMax();
+				const bool right_clicked = ImGui::IsItemClicked(ImGuiMouseButton_Right);
+
+				int slot = 0;
+				if (removable) m_Remove = ui::header_button(ICON_FA_TRASH_CAN, "Remove component", true, hmin, hmax, slot++);
+				if (ui::header_button(ICON_FA_ELLIPSIS_VERTICAL, "Copy, paste", false, hmin, hmax, slot) || right_clicked)
+					ImGui::OpenPopup("##ComponentMenu");
+
+				if (ImGui::BeginPopup("##ComponentMenu")) {
+					if (ImGui::MenuItem((std::string(ICON_FA_COPY "  Copy ") + label).c_str()))
+						copy_component(entity, meta, label);
+
+					const auto targets = paste_targets(entity);
+					std::string paste = ICON_FA_PASTE "  Paste Values";
+					if (targets.size() > 1) paste += " to " + std::to_string(targets.size()) + " Entities";
+					if (ImGui::MenuItem(paste.c_str(), nullptr, false, s_Clipboard.meta == meta))
+						s_PendingPaste = PendingPaste{ targets, false };
+
+					if (removable) {
+						ImGui::Separator();
+						ImGui::PushStyleColor(ImGuiCol_Text, ui::col::danger);
+						if (ImGui::MenuItem(ICON_FA_TRASH_CAN "  Remove Component")) m_Remove = true;
+						ImGui::PopStyleColor();
+					}
+					ImGui::EndPopup();
+				}
 			}
 
 			~ComponentSection() {
@@ -161,7 +279,7 @@ namespace editor {
 			if (!transform) return;
 
 			// Every entity has a transform, so it has no remove button.
-			ComponentSection section("Transform", ICON_FA_ARROWS_UP_DOWN_LEFT_RIGHT, "Transform", /*removable*/ false);
+			ComponentSection section(entity, "Transform", ICON_FA_ARROWS_UP_DOWN_LEFT_RIGHT, "Transform", /*removable*/ false);
 			if (!section.body_visible()) return;
 
 			if (ui::begin_properties("##Props")) {
@@ -179,7 +297,7 @@ namespace editor {
 			auto* shape = entity.try_get_component<me::components::Shape3DComponent>();
 			if (!shape) return;
 
-			ComponentSection section("Shape3D", ICON_FA_SHAPES, "Shape 3D");
+			ComponentSection section(entity, "MeshRenderer", ICON_FA_SHAPES, "Shape 3D");
 			if (section.remove_clicked()) { remove_via_history(entity, "MeshRenderer", command_history); return; }
 			if (!section.body_visible()) return;
 
@@ -209,7 +327,7 @@ namespace editor {
 			auto* mat = entity.try_get_component<me::components::MaterialComponent>();
 			if (!mat) return;
 
-			ComponentSection section("Material", ICON_FA_PALETTE, "Material");
+			ComponentSection section(entity, "Material", ICON_FA_PALETTE, "Material");
 			if (section.remove_clicked()) { remove_via_history(entity, "Material", command_history); return; }
 			if (!section.body_visible()) return;
 
@@ -253,7 +371,7 @@ namespace editor {
 			auto* modelComp = entity.try_get_component<me::components::Model3DComponent>();
 			if (!modelComp) return;
 
-			ComponentSection section("Model3D", ICON_FA_CUBES, "3D Model");
+			ComponentSection section(entity, "Model", ICON_FA_CUBES, "3D Model");
 			if (section.remove_clicked()) { remove_via_history(entity, "Model", command_history); return; }
 			if (!section.body_visible()) return;
 
@@ -286,7 +404,7 @@ namespace editor {
 			auto* light = entity.try_get_component<me::components::LightComponent>();
 			if (!light) return;
 
-			ComponentSection section("Light", ICON_FA_LIGHTBULB, "Light");
+			ComponentSection section(entity, "Light", ICON_FA_LIGHTBULB, "Light");
 			if (section.remove_clicked()) { remove_via_history(entity, "Light", command_history); return; }
 			if (!section.body_visible()) return;
 
@@ -312,7 +430,7 @@ namespace editor {
 			auto* light = entity.try_get_component<me::components::DirectionalLightComponent>();
 			if (!light) return;
 
-			ComponentSection section("DirLight", ICON_FA_SUN, "Directional Light");
+			ComponentSection section(entity, "DirectionalLight", ICON_FA_SUN, "Directional Light");
 			if (section.remove_clicked()) { remove_via_history(entity, "DirectionalLight", command_history); return; }
 			if (!section.body_visible()) return;
 
@@ -358,7 +476,7 @@ namespace editor {
 			auto* cam = entity.try_get_component<me::components::CameraComponent>();
 			if (!cam) return;
 
-			ComponentSection section("Camera", ICON_FA_VIDEO, "Camera");
+			ComponentSection section(entity, "Camera", ICON_FA_VIDEO, "Camera");
 			if (section.remove_clicked()) { remove_via_history(entity, "Camera", command_history); return; }
 			if (!section.body_visible()) return;
 
@@ -390,7 +508,7 @@ namespace editor {
 			auto* rb = entity.try_get_component<me::components::RigidBodyComponent>();
 			if (!rb) return;
 
-			ComponentSection section("RigidBody", ICON_FA_WEIGHT_HANGING, "Rigid Body");
+			ComponentSection section(entity, "RigidBody", ICON_FA_WEIGHT_HANGING, "Rigid Body");
 			if (section.remove_clicked()) { remove_via_history(entity, "RigidBody", command_history); return; }
 			if (!section.body_visible()) return;
 
@@ -439,7 +557,7 @@ namespace editor {
 			auto* col = entity.try_get_component<me::components::BoxColliderComponent>();
 			if (!col) return;
 
-			ComponentSection section("BoxCollider", ICON_FA_BOX, "Box Collider");
+			ComponentSection section(entity, "BoxCollider", ICON_FA_BOX, "Box Collider");
 			if (section.remove_clicked()) { remove_via_history(entity, "BoxCollider", command_history); return; }
 			if (!section.body_visible()) return;
 
@@ -458,7 +576,7 @@ namespace editor {
 			auto* col = entity.try_get_component<me::components::SphereColliderComponent>();
 			if (!col) return;
 
-			ComponentSection section("SphereCollider", ICON_FA_GLOBE, "Sphere Collider");
+			ComponentSection section(entity, "SphereCollider", ICON_FA_GLOBE, "Sphere Collider");
 			if (section.remove_clicked()) { remove_via_history(entity, "SphereCollider", command_history); return; }
 			if (!section.body_visible()) return;
 
@@ -495,7 +613,7 @@ namespace editor {
 			auto* audio = entity.try_get_component<me::components::AudioSourceComponent>();
 			if (!audio) return;
 
-			ComponentSection section("AudioSource", ICON_FA_VOLUME_HIGH, "Audio Source");
+			ComponentSection section(entity, "AudioSource", ICON_FA_VOLUME_HIGH, "Audio Source");
 			if (section.remove_clicked()) { remove_via_history(entity, "AudioSource", command_history); return; }
 			if (!section.body_visible()) return;
 
@@ -544,7 +662,7 @@ namespace editor {
 			auto* listener = entity.try_get_component<me::components::AudioListenerComponent>();
 			if (!listener) return;
 
-			ComponentSection section("AudioListener", ICON_FA_HEADPHONES, "Audio Listener");
+			ComponentSection section(entity, "AudioListener", ICON_FA_HEADPHONES, "Audio Listener");
 			if (section.remove_clicked()) { remove_via_history(entity, "AudioListener", command_history); return; }
 			if (!section.body_visible()) return;
 
@@ -560,7 +678,7 @@ namespace editor {
 			auto* bgm = entity.try_get_component<me::components::BackgroundMusicComponent>();
 			if (!bgm) return;
 
-			ComponentSection section("BackgroundMusic", ICON_FA_MUSIC, "Background Music");
+			ComponentSection section(entity, "BackgroundMusic", ICON_FA_MUSIC, "Background Music");
 			if (section.remove_clicked()) { remove_via_history(entity, "BackgroundMusic", command_history); return; }
 			if (!section.body_visible()) return;
 
@@ -628,7 +746,7 @@ namespace editor {
 
 			if (script_comp) {
 				// Scripts are detached one by one below, not as a whole component.
-				ComponentSection section("Scripts", ICON_FA_CODE, "Lua Scripts", /*removable*/ false);
+				ComponentSection section(entity, "Script", ICON_FA_CODE, "Lua Scripts", /*removable*/ false);
 				if (section.body_visible()) {
 					size_t script_to_delete = (size_t)-1;
 					const float button_size = ImGui::GetFrameHeight();
@@ -731,6 +849,22 @@ namespace editor {
 			}
 
 			if (ImGui::BeginPopup("AddComponentPopup")) {
+				// A copied component (other than Transform, which every entity
+				// has) can go onto the entities that don't have it yet.
+				if (!s_Clipboard.meta.empty() && s_Clipboard.meta != "Transform") {
+					auto& reg = me::get_registry();
+					const auto* meta = me::ecs::find(s_Clipboard.meta);
+					std::vector<me::entity::entity_id> missing;
+					for (auto id : paste_targets(entity))
+						if (meta && !meta->has(reg, id)) missing.push_back(id);
+
+					ImGui::SeparatorText("Clipboard");
+					std::string paste = ICON_FA_PASTE "  Paste " + s_Clipboard.label;
+					if (missing.size() > 1) paste += " to " + std::to_string(missing.size()) + " Entities";
+					if (ImGui::MenuItem(paste.c_str(), nullptr, false, !missing.empty()))
+						s_PendingPaste = PendingPaste{ missing, true };
+				}
+
 				bool first = true;
 				AddGroup prev = AddGroup::Rendering;
 				for (const auto& c : inspector_components()) {
@@ -754,14 +888,30 @@ namespace editor {
 
 	} // namespace
 
-	void InspectorPanel::on_imgui_render(me::Entity selected_entity, editor::CommandHistory& command_history) {
+	void InspectorPanel::on_imgui_render(me::Entity selected_entity, const std::vector<me::entity::entity_id>& selection,
+		editor::CommandHistory& command_history) {
 		ImGui::Begin("Inspector");
+		s_Selection = &selection;
 
 		if (selected_entity.is_valid()) {
 			// The header, Transform and Scripts are special (no remove button /
 			// bespoke UI), so they're drawn explicitly; everything else comes
 			// from the table.
 			draw_header(selected_entity, command_history);
+
+			// With several selected, the fields edit the active entity only.
+			int selected_count = 0;
+			for (auto e : selection)
+				if (me::get_registry().is_alive(e)) ++selected_count;
+			if (selected_count > 1) {
+				ImGui::TextColored(ui::col::text_dim, ICON_FA_LAYER_GROUP "  %d selected", selected_count);
+				ImGui::SameLine();
+				ImGui::TextColored(ui::col::text_faint, "- the fields edit this one");
+				ui::tooltip("Delete, Duplicate, the gizmo and Paste Values (in a component's menu) "
+					"apply to every selected entity; the fields below edit this one.");
+				ImGui::Spacing();
+			}
+
 			draw_transform(selected_entity, command_history);
 
 			for (const auto& c : inspector_components()) {
@@ -776,6 +926,8 @@ namespace editor {
 		}
 
 		ImGui::End();
+		s_Selection = nullptr;
+		run_pending_paste(command_history); // after the widgets: see PendingPaste
 	}
 
 }

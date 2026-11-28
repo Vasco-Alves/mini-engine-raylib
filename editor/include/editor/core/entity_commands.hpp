@@ -4,11 +4,13 @@
 // entity. All of them drive off the engine component registry (me::ecs), so any
 // component the engine can serialize is automatically supported.
 //
-// Entity ids in mini-ecs are never reused, which is what makes storing ids in
-// the history safe: a stale id can only ever refer to a dead entity, so a
-// command whose target has vanished degrades to a no-op instead of corrupting
-// another entity. The one wrinkle is that an entity restored by Undo gets a
-// NEW id; each command updates its own stored id so its Redo stays paired.
+// These commands store raw entity ids. mini-ecs recycles a destroyed entity's
+// id (with a new generation) once the frame's deferred deletions run, so an
+// id means "the entity there when this command last ran": the history relies
+// on replaying strictly in order to find the same entity at it again. An
+// entity restored by Undo gets a new id; each command updates its own stored
+// id so its Redo stays paired. (Component edits hold generation-checked
+// me::Entity handles instead, which turn into no-ops once stale.)
 
 #include "editor/core/icommands.hpp"
 
@@ -16,9 +18,14 @@
 #include <mini-engine-raylib/ecs/component_registry.hpp>
 #include <mini-engine-raylib/ecs/components.hpp>
 
+#include <raymath.h>
+
+#include <algorithm>
+#include <cstddef>
 #include <functional>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace editor {
@@ -78,80 +85,147 @@ namespace editor {
 	};
 
 	// =========================================================================
-	// DELETE ENTITY — snapshots every component + hierarchy links.
-	// Undo recreates the entity (new id), reattaches it to its old parent and
-	// re-claims the children that were orphaned by the delete.
+	// DELETE ENTITIES — one or several (a multi-selection) as one step.
+	// Snapshots every component and hierarchy link; children outside the set
+	// are orphaned to the root, as they always were. Undo recreates the set
+	// (new ids), links it back among itself and to the entities that survived,
+	// in the original sibling order, and re-claims the orphans. Deleting a
+	// parent together with its child therefore restores the pair intact.
 	// =========================================================================
-	class DeleteEntityCommand : public ICommand {
+	class DeleteEntitiesCommand : public ICommand {
 	public:
-		DeleteEntityCommand(me::Registry& reg, me::entity::entity_id entity)
-			: m_Reg(&reg), m_Entity(entity) {}
+		DeleteEntitiesCommand(me::Registry& reg, const std::vector<me::entity::entity_id>& entities)
+			: m_Reg(&reg) {
+			for (auto e : entities)
+				if (e != me::entity::null && reg.is_alive(e) &&
+					std::find(m_Entities.begin(), m_Entities.end(), e) == m_Entities.end())
+					m_Entities.push_back(e);
+		}
 
 		void Execute() override {
-			if (!m_Reg->is_alive(m_Entity)) return;
+			// Snapshot once, on the first Execute (Redo reuses it, re-keyed by Undo).
+			if (!m_Snapshotted) snapshot();
 
-			// Snapshot once, on the first Execute (Redo reuses it).
-			if (m_Snapshot.is_null()) {
-				m_Snapshot = me::ecs::json::object();
-				for (const auto& m : me::ecs::components())
-					if (m.has(*m_Reg, m_Entity)) m_Snapshot[m.name] = m.save(*m_Reg, m_Entity);
-
-				if (auto* t = m_Reg->try_get_component<me::components::TransformComponent>(m_Entity)) {
-					m_Parent = t->parent;
-					m_Children = t->children;
-				}
-			}
-
-			// Same teardown the editor always did: unlink from the parent and
-			// orphan the children so they survive as root entities.
-			if (auto* t = m_Reg->try_get_component<me::components::TransformComponent>(m_Entity)) {
-				if (t->parent != me::entity::null)
-					if (auto* p = m_Reg->try_get_component<me::components::TransformComponent>(t->parent))
-						p->remove_child(m_Entity);
+			// Unlink everything first, then destroy: unlinking reads parents and
+			// children that may themselves be in the set.
+			for (auto e : m_Entities) {
+				auto* t = transform(e);
+				if (!t) continue;
+				if (auto* p = transform(t->parent)) p->remove_child(e);
 				for (auto child : t->children)
-					if (auto* ct = m_Reg->try_get_component<me::components::TransformComponent>(child))
-						ct->parent = me::entity::null;
+					if (auto* ct = transform(child)) ct->parent = me::entity::null;
 			}
-			m_Reg->destroy_entity(m_Entity);
+			for (auto e : m_Entities)
+				if (m_Reg->is_alive(e)) m_Reg->destroy_entity(e);
 		}
 
 		void Undo() override {
-			if (m_Snapshot.is_null()) return;
+			// 1. Recreate the entities and their components.
+			std::unordered_map<me::entity::entity_id, me::entity::entity_id> remap;
+			for (const auto& s : m_Saved) {
+				const auto id = m_Reg->create_entity().get_id();
+				remap[s.id] = id;
+				for (const auto& m : me::ecs::components())
+					if (s.components.contains(m.name)) m.load(*m_Reg, id, s.components[m.name]);
+			}
+			auto resolve = [&](me::entity::entity_id id) {
+				if (auto it = remap.find(id); it != remap.end()) return it->second;
+				return (id != me::entity::null && m_Reg->is_alive(id)) ? id : me::entity::null;
+			};
 
-			auto restored = m_Reg->create_entity();
-			m_Entity = restored.get_id(); // future Redo deletes the restored entity
-
-			for (const auto& m : me::ecs::components())
-				if (m_Snapshot.contains(m.name)) m.load(*m_Reg, m_Entity, m_Snapshot[m.name]);
-
-			// Transform::load only reads the local TRS — re-link the hierarchy here.
-			if (auto* t = m_Reg->try_get_component<me::components::TransformComponent>(m_Entity)) {
-				t->parent = me::entity::null;
-				if (m_Parent != me::entity::null && m_Reg->is_alive(m_Parent)) {
-					if (auto* p = m_Reg->try_get_component<me::components::TransformComponent>(m_Parent)) {
-						t->parent = m_Parent;
-						p->add_child(m_Entity);
-					}
+			// 2. Transform::load only reads the local TRS: rebuild the links.
+			//    Each restored entity first gets its children back, in their old
+			//    order (restored ones and the orphans that survived)...
+			for (const auto& s : m_Saved) {
+				if (auto* t = transform(remap[s.id])) {
+					t->parent = me::entity::null;
+					t->children.clear();
 				}
-				t->children.clear();
-				for (auto child : m_Children) {
-					if (!m_Reg->is_alive(child)) continue;
-					if (auto* ct = m_Reg->try_get_component<me::components::TransformComponent>(child)) {
-						ct->parent = m_Entity;
-						t->add_child(child);
-					}
+			}
+			for (const auto& s : m_Saved) {
+				const auto id = remap[s.id];
+				auto* t = transform(id);
+				if (!t) continue;
+				for (auto c : s.children) {
+					const auto child = resolve(c);
+					auto* ct = transform(child);
+					if (!ct) continue;
+					// An orphan reparented since would sit under two parents.
+					if (ct->parent != me::entity::null && ct->parent != id)
+						if (auto* other = transform(ct->parent)) other->remove_child(child);
+					ct->parent = id;
+					t->children.push_back(child);
 				}
+			}
+			// ...then the ones whose parent survived go back to their old slot
+			//    among its children (ascending, so earlier slots fill first).
+			std::vector<const Saved*> by_slot;
+			for (const auto& s : m_Saved) by_slot.push_back(&s);
+			std::sort(by_slot.begin(), by_slot.end(),
+				[](const Saved* a, const Saved* b) { return a->index_in_parent < b->index_in_parent; });
+			for (const Saved* s : by_slot) {
+				if (remap.count(s->parent)) continue; // linked by its restored parent above
+				const auto parent = resolve(s->parent);
+				auto* pt = transform(parent);
+				auto* t = transform(remap[s->id]);
+				if (!pt || !t) continue;
+				t->parent = parent;
+				const size_t at = std::min(s->index_in_parent, pt->children.size());
+				pt->children.insert(pt->children.begin() + (std::ptrdiff_t)at, remap[s->id]);
+			}
+
+			// 3. A Redo deletes the restored entities: re-key the snapshot.
+			for (auto& s : m_Saved) {
+				if (auto it = remap.find(s.parent); it != remap.end()) s.parent = it->second;
+				for (auto& c : s.children)
+					if (auto it = remap.find(c); it != remap.end()) c = it->second;
+			}
+			m_Entities.clear();
+			for (auto& s : m_Saved) {
+				s.id = remap[s.id];
+				m_Entities.push_back(s.id);
 			}
 		}
 
-		me::entity::entity_id entity_id() const { return m_Entity; }
-
 	private:
+		struct Saved {
+			me::entity::entity_id id;
+			me::ecs::json components;
+			me::entity::entity_id parent = me::entity::null;
+			size_t index_in_parent = 0;
+			std::vector<me::entity::entity_id> children;
+		};
+
+		me::components::TransformComponent* transform(me::entity::entity_id id) {
+			if (id == me::entity::null || !m_Reg->is_alive(id)) return nullptr;
+			return m_Reg->try_get_component<me::components::TransformComponent>(id);
+		}
+
+		void snapshot() {
+			m_Snapshotted = true;
+			for (auto e : m_Entities) {
+				if (!m_Reg->is_alive(e)) continue;
+				Saved s;
+				s.id = e;
+				s.components = me::ecs::json::object();
+				for (const auto& m : me::ecs::components())
+					if (m.has(*m_Reg, e)) s.components[m.name] = m.save(*m_Reg, e);
+				if (auto* t = transform(e)) {
+					s.parent = t->parent;
+					s.children = t->children;
+					if (auto* p = transform(t->parent)) {
+						auto it = std::find(p->children.begin(), p->children.end(), e);
+						s.index_in_parent = (size_t)(it - p->children.begin());
+					}
+				}
+				m_Saved.push_back(std::move(s));
+			}
+		}
+
 		me::Registry* m_Reg;
-		me::entity::entity_id m_Entity;
-		me::ecs::json m_Snapshot; // null until first Execute
-		me::entity::entity_id m_Parent = me::entity::null;
-		std::vector<me::entity::entity_id> m_Children;
+		std::vector<me::entity::entity_id> m_Entities;
+		std::vector<Saved> m_Saved;
+		bool m_Snapshotted = false;
 	};
 
 	// =========================================================================
@@ -208,50 +282,78 @@ namespace editor {
 	};
 
 	// =========================================================================
-	// REPARENT — hierarchy drag-drop and "Unparent". Stores both sides of the
-	// move (parent + the local position that keeps the world position intact).
+	// REPARENT — hierarchy drag-drop and "Unparent" (null parent = root). The
+	// entity stays where it is in the world: its local position, rotation and
+	// scale are recomputed against the new parent (the shear a rotated,
+	// unevenly scaled parent would need is dropped). Undo puts it back under
+	// its old parent, in its old place among the siblings.
 	// =========================================================================
 	class ReparentCommand : public ICommand {
 	public:
-		ReparentCommand(me::Registry& reg, me::entity::entity_id entity,
-			me::entity::entity_id new_parent, Vector3 new_local_pos)
-			: m_Reg(&reg), m_Entity(entity), m_NewParent(new_parent), m_NewPos(new_local_pos) {
-			if (auto* t = m_Reg->try_get_component<me::components::TransformComponent>(entity)) {
-				m_OldParent = t->parent;
-				m_OldPos = t->position;
+		ReparentCommand(me::Registry& reg, me::entity::entity_id entity, me::entity::entity_id new_parent)
+			: m_Reg(&reg), m_Entity(entity), m_NewParent(new_parent) {
+			auto* t = transform(entity);
+			if (!t) return;
+			m_OldParent = t->parent;
+			m_Old = { t->position, t->rotation, t->rotation_quat, t->scale };
+			if (auto* p = transform(t->parent)) {
+				auto it = std::find(p->children.begin(), p->children.end(), entity);
+				m_OldIndex = (size_t)(it - p->children.begin());
 			}
+
+			// The entity's world matrix, expressed in the new parent's space.
+			Matrix local = t->model_matrix;
+			if (auto* p = transform(new_parent)) local = MatrixMultiply(t->model_matrix, MatrixInvert(p->model_matrix));
+			Vector3 position, scale;
+			Quaternion rotation;
+			MatrixDecompose(local, &position, &rotation, &scale);
+			rotation = QuaternionNormalize(rotation);
+			const Vector3 euler = QuaternionToEuler(rotation);
+			m_New = { position, { euler.x * RAD2DEG, euler.y * RAD2DEG, euler.z * RAD2DEG }, rotation, scale };
 		}
 
-		void Execute() override { apply(m_NewParent, m_NewPos); }
-		void Undo() override { apply(m_OldParent, m_OldPos); }
+		void Execute() override { apply(m_NewParent, m_New, (size_t)-1); }
+		void Undo() override { apply(m_OldParent, m_Old, m_OldIndex); }
 
 	private:
-		void apply(me::entity::entity_id parent, const Vector3& pos) {
-			if (!m_Reg->is_alive(m_Entity)) return;
-			auto* t = m_Reg->try_get_component<me::components::TransformComponent>(m_Entity);
+		struct Local {
+			Vector3 position{ 0.0f, 0.0f, 0.0f };
+			Vector3 rotation{ 0.0f, 0.0f, 0.0f }; // Euler degrees (the Inspector's)
+			Quaternion rotation_quat{ 0.0f, 0.0f, 0.0f, 1.0f };
+			Vector3 scale{ 1.0f, 1.0f, 1.0f };
+		};
+
+		me::components::TransformComponent* transform(me::entity::entity_id id) {
+			if (id == me::entity::null || !m_Reg->is_alive(id)) return nullptr;
+			return m_Reg->try_get_component<me::components::TransformComponent>(id);
+		}
+
+		// `index`: where among the parent's children (past the end = last).
+		void apply(me::entity::entity_id parent, const Local& s, size_t index) {
+			auto* t = transform(m_Entity);
 			if (!t) return;
 
-			if (t->parent != me::entity::null)
-				if (auto* p = m_Reg->try_get_component<me::components::TransformComponent>(t->parent))
-					p->remove_child(m_Entity);
-
+			if (auto* p = transform(t->parent)) p->remove_child(m_Entity);
 			t->parent = me::entity::null;
-			if (parent != me::entity::null && m_Reg->is_alive(parent)) {
-				if (auto* p = m_Reg->try_get_component<me::components::TransformComponent>(parent)) {
-					t->parent = parent;
-					p->add_child(m_Entity);
-				}
+			if (auto* p = transform(parent)) {
+				t->parent = parent;
+				const size_t at = std::min(index, p->children.size());
+				p->children.insert(p->children.begin() + (std::ptrdiff_t)at, m_Entity);
 			}
-			t->position = pos;
+			t->position = s.position;
+			t->rotation = s.rotation;
+			t->rotation_quat = s.rotation_quat;
+			t->scale = s.scale;
 			t->is_dirty = true;
 		}
 
 		me::Registry* m_Reg;
 		me::entity::entity_id m_Entity;
 		me::entity::entity_id m_NewParent;
-		Vector3 m_NewPos;
 		me::entity::entity_id m_OldParent = me::entity::null;
-		Vector3 m_OldPos{ 0.0f, 0.0f, 0.0f };
+		size_t m_OldIndex = (size_t)-1;
+		Local m_Old;
+		Local m_New;
 	};
 
 	// =========================================================================

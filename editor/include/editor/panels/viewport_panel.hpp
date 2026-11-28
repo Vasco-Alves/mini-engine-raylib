@@ -2,6 +2,7 @@
 
 #include <raylib.h>
 #include <string>
+#include <vector>
 #include <mini-ecs/registry.hpp>
 #include <mini-ecs/entity.hpp>
 #include <mini-engine-raylib/ecs/components.hpp>
@@ -22,7 +23,10 @@ namespace editor {
 		void on_imgui_render(
 			me::components::TransformComponent& cam_transform,
 			me::components::CameraComponent& camera,
-			me::Entity selected_entity,
+			me::Entity selected_entity,      // the active entity: carries the gizmo
+			// What a gizmo drag moves: the selected entities with no selected
+			// ancestor (SceneHierarchyPanel::selection_roots).
+			const std::vector<me::entity::entity_id>& selection_roots,
 			int gizmo_type,
 			editor::CommandHistory& command_history,
 			Texture2D* raytraced_texture,

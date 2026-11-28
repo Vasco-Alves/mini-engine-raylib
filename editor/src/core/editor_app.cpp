@@ -34,8 +34,64 @@
 #include <mini-engine-raylib/systems/camera_system.hpp>
 #include <mini-engine-raylib/systems/physics_system.hpp>
 #include <mini-engine-raylib/systems/audio_system.hpp>
+#include <mini-engine-raylib/render/bvh.hpp> // a model's local bounds (selection outline)
 
 namespace editor {
+
+	namespace {
+
+		// The 12 edges of the box [lo, hi] through `m`, drawn as corner brackets
+		// (a quarter of each edge from both ends): marks the object without
+		// hiding it.
+		void draw_box_corners(Vector3 lo, Vector3 hi, const Matrix& m, ::Color c) {
+			Vector3 p[8];
+			for (int i = 0; i < 8; ++i)
+				p[i] = Vector3Transform({ (i & 1) ? hi.x : lo.x, (i & 2) ? hi.y : lo.y, (i & 4) ? hi.z : lo.z }, m);
+			for (int i = 0; i < 8; ++i) {
+				for (int bit = 1; bit < 8; bit <<= 1) {
+					if (i & bit) continue; // each edge once, from its lower corner
+					const Vector3 a = p[i], b = p[i | bit];
+					const Vector3 d = Vector3Scale(Vector3Subtract(b, a), 0.25f);
+					DrawLine3D(a, Vector3Add(a, d), c);
+					DrawLine3D(b, Vector3Subtract(b, d), c);
+				}
+			}
+		}
+
+		// Selected entities in the viewport: brackets on each one's oriented
+		// bounds (primitive, or the model's mesh bounds), or a small box for
+		// things with no geometry (lights, cameras, empties). The active
+		// entity, which has the gizmo and fills the Inspector, is brighter.
+		void draw_selection_outlines(me::Registry& reg, const std::vector<me::entity::entity_id>& selection,
+			me::entity::entity_id active) {
+			using namespace me::components;
+			for (auto e : selection) {
+				if (!reg.is_alive(e)) continue;
+				auto* t = reg.try_get_component<TransformComponent>(e);
+				if (!t) continue;
+
+				Matrix m = t->model_matrix;
+				Vector3 lo = { -1.0f, -1.0f, -1.0f }, hi = { 1.0f, 1.0f, 1.0f }; // unit primitives span -1..1
+				const auto* model = reg.try_get_component<Model3DComponent>(e);
+				const auto* blas = model ? me::assets::internal_get_model_bvh(model->model) : nullptr;
+				if (auto* shape = reg.try_get_component<Shape3DComponent>(e)) {
+					if (shape->type == Shape3DComponent::Plane) lo.y = hi.y = 0.0f;
+				} else if (blas && blas->local_bounds.valid()) {
+					lo = blas->local_bounds.min;
+					hi = blas->local_bounds.max;
+				} else {
+					m = MatrixTranslate(t->model_matrix.m12, t->model_matrix.m13, t->model_matrix.m14);
+					lo = { -0.35f, -0.35f, -0.35f };
+					hi = { 0.35f, 0.35f, 0.35f };
+				}
+
+				// ui::col::accent_text (active) and ui::col::accent.
+				const ::Color c = (e == active) ? ::Color{ 187, 163, 255, 255 } : ::Color{ 139, 92, 246, 255 };
+				draw_box_corners(lo, hi, m, c);
+			}
+		}
+
+	} // namespace
 
 	void EditorApp::on_start() {
 		me::input::bind_digital_axis("MoveY", me::input::Key::Q, me::input::Key::E, 1.0f);
@@ -168,10 +224,13 @@ namespace editor {
 			request_open_scene(e->filepath);
 			});
 		bus.subscribe<me::events::EntitySelectedEvent>([this](auto* e) {
-			m_HierarchyPanel.set_selected_entity(e->entity_id);
+			if (e->toggle) m_HierarchyPanel.toggle_selected(e->entity_id);
+			else m_HierarchyPanel.set_selected_entity(e->entity_id);
 
+			// Orbit around the active entity.
 			auto& reg = me::get_registry();
-			if (auto* t = reg.try_get_component<me::components::TransformComponent>(e->entity_id)) {
+			const auto active = m_HierarchyPanel.get_selected_entity().get_id();
+			if (auto* t = reg.try_get_component<me::components::TransformComponent>(active)) {
 				m_OrbitTarget = { t->position.x, t->position.y, t->position.z };
 			}
 			});
@@ -195,6 +254,10 @@ namespace editor {
 		}
 
 		if (!m_IsProjectLoaded) return;
+
+		// Before anything this frame can create an entity (and reuse the id of
+		// one destroyed last frame), forget the destroyed ones.
+		m_HierarchyPanel.prune_selection();
 
 		// A script's Engine.quit() arrived during world_update; stop play now,
 		// at a safe point outside the script iteration.
@@ -467,6 +530,9 @@ namespace editor {
 				};
 				DrawLine3D(top_mid, { top_mid.x + up.x * 0.25f, top_mid.y + up.y * 0.25f, top_mid.z + up.z * 0.25f }, c);
 			}
+
+			// 4. Selection: corner brackets on each selected entity's bounds.
+			draw_selection_outlines(reg, m_HierarchyPanel.get_selection(), m_HierarchyPanel.get_selected_entity().get_id());
 		}
 
 		// --- Draw Physics Hitboxes ---
@@ -529,7 +595,7 @@ namespace editor {
 			if (t) m_OrbitTarget = { t->position.x, t->position.y, t->position.z };
 		}
 
-		if (panels.inspector) m_InspectorPanel.on_imgui_render(selected_entity, m_CommandHistory);
+		if (panels.inspector) m_InspectorPanel.on_imgui_render(selected_entity, m_HierarchyPanel.get_selection(), m_CommandHistory);
 		if (panels.browser) m_BrowserPanel.on_imgui_render();
 		if (panels.console) m_ConsolePanel.on_imgui_render();
 		if (panels.animation) {
@@ -551,6 +617,7 @@ namespace editor {
 			m_EditorCameraTransform,
 			m_EditorCamera,
 			selected_entity,
+			m_HierarchyPanel.selection_roots(),   // what a gizmo drag moves
 			active_gizmo,
 			m_CommandHistory,
 			show_rt_view ? m_Raytracer.get_texture() : nullptr,
@@ -620,8 +687,7 @@ namespace editor {
 			if (ctrl && shift && ImGui::IsKeyPressed(ImGuiKey_S)) {
 				open_save_as_modal();
 			} else if (ctrl && ImGui::IsKeyPressed(ImGuiKey_S)) {
-				save_scene();
-				me::logger::info("Saved scene in " + m_CurrentScenePath);
+				if (save_scene()) me::logger::info("Saved scene in " + m_CurrentScenePath);
 			}
 
 			// New Scene (Ctrl + N)
@@ -642,17 +708,20 @@ namespace editor {
 		// Entity shortcuts — only when not flying and not typing
 		if (!m_IsFlying && !wantText) {
 
-			// 4. Escape to deselect
+			// 4. Escape to deselect, Ctrl + A to select everything
 			if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
 				m_HierarchyPanel.set_selected_entity(me::entity::null);
 			}
+			if (ctrl && ImGui::IsKeyPressed(ImGuiKey_A)) {
+				m_HierarchyPanel.select_all();
+			}
 
-			// 5. Delete selected entity (undoable)
+			// 5. Delete the selected entities (undoable)
 			if (selected != me::entity::null && ImGui::IsKeyPressed(ImGuiKey_Delete)) {
 				delete_selected_entity();
 			}
 
-			// 6. Duplicate entity (Ctrl + D, undoable)
+			// 6. Duplicate them (Ctrl + D, undoable)
 			if (selected != me::entity::null && ctrl && ImGui::IsKeyPressed(ImGuiKey_D)) {
 				duplicate_selected_entity();
 			}
@@ -690,23 +759,15 @@ namespace editor {
 		}
 	}
 
-	// Both helpers route through the command history, so the operations are
-	// undoable and shared by the shortcuts and the Edit menu.
+	// Both act on the whole selection through the command history (one undo
+	// step each), shared by the shortcuts, the Edit menu and the Hierarchy's
+	// context menu.
 	void EditorApp::delete_selected_entity() {
-		auto selected = m_HierarchyPanel.get_selected_entity().get_id();
-		if (selected == me::entity::null) return;
-		m_CommandHistory.AddCommand(std::make_unique<editor::DeleteEntityCommand>(me::get_registry(), selected));
-		m_HierarchyPanel.set_selected_entity(me::entity::null);
+		m_HierarchyPanel.delete_selection(m_CommandHistory);
 	}
 
 	void EditorApp::duplicate_selected_entity() {
-		auto selected = m_HierarchyPanel.get_selected_entity().get_id();
-		if (selected == me::entity::null) return;
-		auto cmd = std::make_unique<editor::DuplicateEntityCommand>(me::get_registry(), selected);
-		auto* raw = cmd.get();
-		m_CommandHistory.AddCommand(std::move(cmd));
-		if (raw->clone_id() != me::entity::null)
-			m_HierarchyPanel.set_selected_entity(raw->clone_id());
+		m_HierarchyPanel.duplicate_selection(m_CommandHistory);
 	}
 
 	// ====================================================================
@@ -1379,6 +1440,7 @@ namespace editor {
 				if (ImGui::MenuItemEx("Redo", ICON_FA_ROTATE_RIGHT, "Ctrl+Y", false, m_CommandHistory.CanRedo())) m_CommandHistory.Redo();
 				ImGui::Separator();
 				bool has_selection = m_HierarchyPanel.get_selected_entity().is_valid();
+				if (ImGui::MenuItemEx("Select All", ICON_FA_OBJECT_GROUP, "Ctrl+A")) m_HierarchyPanel.select_all();
 				if (ImGui::MenuItemEx("Duplicate", ICON_FA_CLONE, "Ctrl+D", false, has_selection)) duplicate_selected_entity();
 				if (ImGui::MenuItemEx("Delete", ICON_FA_TRASH_CAN, "Del", false, has_selection)) delete_selected_entity();
 				ImGui::EndMenu();
@@ -1712,16 +1774,23 @@ namespace editor {
 				tooltip("Save with Ctrl+S");
 			}
 
-			// Selection.
+			// Selection: the active entity, and how many more are selected.
 			me::Entity selected = m_HierarchyPanel.get_selected_entity();
 			if (selected.is_valid()) {
 				std::string name = "Entity";
 				if (auto* tag = selected.try_get_component<me::components::TagComponent>())
 					if (!tag->name.empty()) name = tag->name;
+				int others = -1;
+				for (auto e : m_HierarchyPanel.get_selection())
+					if (me::get_registry().is_alive(e)) ++others;
 				ImGui::SameLine(0.0f, 24.0f);
 				ImGui::TextColored(col::text_faint, ICON_FA_ARROW_POINTER);
 				ImGui::SameLine(0.0f, 6.0f);
 				ImGui::TextColored(col::text_dim, "%s", name.c_str());
+				if (others > 0) {
+					ImGui::SameLine(0.0f, 6.0f);
+					ImGui::TextColored(col::text_faint, "+%d more", others);
+				}
 			}
 
 			// Counters (right-aligned).
@@ -2161,8 +2230,11 @@ namespace editor {
 					row("Focus selected", "F");
 					row("Gizmo: none/move/rotate/scale", "Q / W / R / S  (Ctrl = snap)");
 					row("Select object", "Left-click in viewport");
+					row("Add to / remove from selection", "Ctrl+click (viewport or hierarchy)");
+					row("Select a range / everything", "Shift+click in hierarchy / Ctrl+A");
 					row("Rename entity", "F2 or double-click in hierarchy");
-					row("Duplicate / delete", "Ctrl+D / Del");
+					row("Duplicate / delete", "Ctrl+D / Del (all selected)");
+					row("Copy / paste a component", "Its ... button, or right-click its header");
 					row("Undo / redo", "Ctrl+Z / Ctrl+Y or Ctrl+Shift+Z");
 					row("Save / Save As / new scene", "Ctrl+S / Ctrl+Shift+S / Ctrl+N");
 					row("Play / stop", "Ctrl+P or the toolbar");

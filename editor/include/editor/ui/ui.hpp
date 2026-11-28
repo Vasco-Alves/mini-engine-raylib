@@ -103,6 +103,9 @@ namespace editor::ui {
 	// Small icon button over the right end of the header just submitted (row
 	// actions such as "remove component"). `danger` turns it red on hover.
 	bool header_button(const char* icon, const char* tip, bool danger = false);
+	// Same, for a header with several buttons: pass the header's rect (taken
+	// right after submitting it); `slot` 0 is the rightmost, 1 the next left.
+	bool header_button(const char* icon, const char* tip, bool danger, ImVec2 header_min, ImVec2 header_max, int slot);
 
 	// =====================================================================
 	// PROPERTY GRID
