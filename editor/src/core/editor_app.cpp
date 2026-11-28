@@ -677,7 +677,9 @@ namespace editor {
 		// running game wants (WASD overlaps the W/S gizmo switches, Delete, etc.),
 		// so while playing the game owns the keyboard and we bail right after
 		// handling stop. A shipped/exported game has no editor shortcuts at all.
-		if (!wantText && !m_IsFlying && ctrl && ImGui::IsKeyPressed(ImGuiKey_P)) {
+		// `false`: no key repeat. Held past ImGui's repeat delay (0.275 s), a
+		// toggle like this fired twice — Play started and stopped at once.
+		if (!wantText && !m_IsFlying && ctrl && ImGui::IsKeyPressed(ImGuiKey_P, false)) {
 			if (m_SceneState == SceneState::Edit) {
 				on_play();
 				me::set_paused(false);
@@ -695,14 +697,15 @@ namespace editor {
 		if (!wantText && !m_IsFlying) {
 
 			// Save Scene (Ctrl + S) / Save Scene As (Ctrl + Shift + S)
-			if (ctrl && shift && ImGui::IsKeyPressed(ImGuiKey_S)) {
+			// (No key repeat for these either: a held Ctrl+S saved again and again.)
+			if (ctrl && shift && ImGui::IsKeyPressed(ImGuiKey_S, false)) {
 				open_save_as_modal();
-			} else if (ctrl && ImGui::IsKeyPressed(ImGuiKey_S)) {
+			} else if (ctrl && ImGui::IsKeyPressed(ImGuiKey_S, false)) {
 				if (save_scene()) me::logger::info("Saved scene in " + m_CurrentScenePath);
 			}
 
 			// New Scene (Ctrl + N)
-			if (ctrl && ImGui::IsKeyPressed(ImGuiKey_N)) {
+			if (ctrl && ImGui::IsKeyPressed(ImGuiKey_N, false)) {
 				request_new_scene();
 			}
 
