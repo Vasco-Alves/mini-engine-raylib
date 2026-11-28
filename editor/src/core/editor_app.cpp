@@ -360,6 +360,11 @@ namespace editor {
 		// While exporting, the progress modal drives the renders at the export
 		// resolution — pause the viewport pass so all time goes to the export.
 		if (m_SceneState == SceneState::Render && !m_IsExporting) {
+			// A debug view waiting for its compile toast to show (draw_raytracer_settings).
+			if (m_PendingDebugViewFrames > 0 && --m_PendingDebugViewFrames == 0) {
+				m_Raytracer.debug_view = m_PendingDebugView;
+				m_Raytracer.reset_accumulation();
+			}
 			m_Raytracer.on_update(me::get_registry(), m_EditorCamera, m_EditorCameraTransform);
 		}
 		update_render_pacing();
@@ -1598,6 +1603,7 @@ namespace editor {
 
 	void EditorApp::exit_render_mode() {
 		m_PathInspectorPanel.clear();
+		m_PendingDebugViewFrames = 0;
 		m_Raytracer.on_stop();           // free the VRAM and vectors
 		m_SceneState = SceneState::Edit;
 		apply_frame_pacing();            // re-cap to the monitor refresh
@@ -1871,6 +1877,65 @@ namespace editor {
 				}
 				ImGui::Spacing();
 			}
+		}
+
+		// --- What the view shows: the image or a debug view (Render mode) ---
+		if (!rt_play_active && section_header("##View", ICON_FA_EYE, "View")) {
+			using me::systems::DebugView;
+			struct ViewOption { const char* name; const char* about; };
+			static const ViewOption views[] = {
+				{ "Image", "The path-traced image." },
+				{ "Normals", "Which way each surface faces, as a colour: the normal's x, y and z become "
+					"red, green and blue, 0.5 being zero, so a floor facing up is light green. "
+					"The tracer lights every point with this normal." },
+				{ "Albedo", "The base colour of each surface, without any light: what the material is "
+					"before the tracer works out how it is lit. Glass shows its tint." },
+				{ "BVH Cost", "How much work each camera ray does to find what it hits: the BVH nodes it "
+					"enters plus the shapes and triangles it tests. Rays that pass near many objects or "
+					"into a detailed model cost the most; the BVH lets the rest skip most of the scene." },
+				{ "Bounces", "How many times the paths of each pixel bounce before they end, on average: "
+					"at the sky, at a light, by the Russian roulette or at Max Bounces. Glass and "
+					"corners keep the light bouncing; open floors let it escape." },
+			};
+			int current = (int)m_Raytracer.debug_view;
+			if (begin_properties("##ViewProps")) {
+				property("Show", "The image, or a debug view of what the tracer works with\nand how hard it works.");
+				const char* names[IM_ARRAYSIZE(views)];
+				for (int i = 0; i < IM_ARRAYSIZE(views); ++i) names[i] = views[i].name;
+				if (ImGui::Combo("##DebugView", &current, names, IM_ARRAYSIZE(names))) {
+					const DebugView chosen = (DebugView)current;
+					// The GPU compiles a view's shader the first time it is shown. The
+					// Bounces build is the whole path tracer: compiling it before the
+					// driver has it cached takes several seconds, and the window
+					// freezes meanwhile. So the toast goes first and the view follows
+					// a few frames later, once the toast is on screen.
+					if (chosen == DebugView::Bounces && m_Raytracer.current_backend == me::systems::RenderBackend::GPU &&
+						m_Raytracer.gpu_ready() && !m_Raytracer.gpu_debug_ready(chosen)) {
+						ui::toast(ui::ToastKind::Info, "Compiling the GPU shader for the Bounces view: the first time can take a few seconds.");
+						m_PendingDebugView = chosen;
+						m_PendingDebugViewFrames = 3;
+						current = (int)m_Raytracer.debug_view;
+					} else {
+						m_Raytracer.debug_view = chosen;
+						m_PendingDebugViewFrames = 0;
+						m_Raytracer.reset_accumulation();
+					}
+				}
+				if (m_Raytracer.debug_view == DebugView::BvhCost) {
+					property("Scale", "The cost shown brightest; costlier rays look the same.");
+					if (ImGui::SliderInt("##CostScale", &m_Raytracer.bvh_cost_max, 10, 1000, "%d tests", ImGuiSliderFlags_Logarithmic)) {
+						m_Raytracer.bvh_cost_max = std::clamp(m_Raytracer.bvh_cost_max, 1, 100000);
+						m_Raytracer.reset_accumulation();
+					}
+				}
+				end_properties();
+			}
+			if (current > 0 && current < IM_ARRAYSIZE(views)) {
+				ImGui::PushTextWrapPos(0.0f);
+				ImGui::TextColored(col::text_dim, "%s", views[current].about);
+				ImGui::PopTextWrapPos();
+			}
+			ImGui::Spacing();
 		}
 
 		// --- Sampling ---

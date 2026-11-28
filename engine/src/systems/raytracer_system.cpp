@@ -69,6 +69,26 @@ namespace me::systems {
 			}();
 			if (barrier) barrier(kGlShaderImageAccessBarrierBit | kGlTextureFetchBarrierBit | kGlTextureUpdateBarrierBit);
 		}
+
+		// The colour a debug view shows for the average of its samples (as
+		// store_debug in raytracer.comp): normals as they are, since the colour
+		// encodes the direction; the base colour with the image's gamma; counts
+		// on the heat scale, `heat_scale` at the top.
+		::Color debug_color(DebugView view, const Vector3& avg, float heat_scale) {
+			Vector3 c = avg;
+			if (view == DebugView::Albedo) {
+				c = { std::sqrt(std::clamp(avg.x, 0.0f, 1.0f)), std::sqrt(std::clamp(avg.y, 0.0f, 1.0f)),
+					std::sqrt(std::clamp(avg.z, 0.0f, 1.0f)) };
+			} else if (view != DebugView::Normals) {
+				c = me::raytracing::heat_color(avg.x / std::max(heat_scale, 1e-6f));
+			}
+			return ::Color{
+				static_cast<unsigned char>(std::clamp(c.x, 0.0f, 1.0f) * 255.0f + 0.5f),
+				static_cast<unsigned char>(std::clamp(c.y, 0.0f, 1.0f) * 255.0f + 0.5f),
+				static_cast<unsigned char>(std::clamp(c.z, 0.0f, 1.0f) * 255.0f + 0.5f),
+				255
+			};
+		}
 	}
 
 	RaytracerSystem::RaytracerSystem() {
@@ -105,7 +125,7 @@ namespace me::systems {
 			m_ComputeShaderProgram = rlLoadShaderProgramCompute(csId);
 
 			if (m_ComputeShaderProgram != 0) {
-				cache_gpu_uniform_locations();
+				cache_gpu_uniform_locations(m_ComputeShaderProgram, m_Loc);
 				recreate_accum_texture();
 				create_specular_lut();
 				me::logger::info("Compute Shader compiled and linked successfully!");
@@ -119,33 +139,61 @@ namespace me::systems {
 		me::logger::info("Raytracer initialized at " + std::to_string(width) + "x" + std::to_string(height));
 	}
 
-	void RaytracerSystem::cache_gpu_uniform_locations() {
-		auto loc = [&](const char* name) { return rlGetLocationUniform(m_ComputeShaderProgram, name); };
-		m_Loc.cam_pos = loc("cam_pos");
-		m_Loc.cam_fwd = loc("cam_fwd");
-		m_Loc.cam_up = loc("cam_up");
-		m_Loc.cam_right = loc("cam_right");
-		m_Loc.cam_fov_scale = loc("cam_fov_scale");
-		m_Loc.frame_count = loc("frame_count");
-		m_Loc.total_frames = loc("total_frames");
-		m_Loc.max_bounces = loc("max_bounces");
-		m_Loc.row_offset = loc("row_offset");
-		m_Loc.num_point_lights = loc("num_point_lights");
-		m_Loc.num_dir_lights = loc("num_dir_lights");
-		m_Loc.num_emitters = loc("num_emitters");
-		m_Loc.ambient_strength = loc("ambient_strength");
-		m_Loc.sky_horizon = loc("sky_horizon");
-		m_Loc.sky_zenith = loc("sky_zenith");
-		m_Loc.sky_intensity = loc("sky_intensity");
-		m_Loc.exposure = loc("exposure");
-		m_Loc.aperture = loc("aperture");
-		m_Loc.focus_distance = loc("focus_distance");
-		m_Loc.firefly_clamp = loc("firefly_clamp");
-		m_Loc.soft_shadows = loc("soft_shadows");
-		m_Loc.enable_reflections = loc("enable_reflections");
-		m_Loc.enable_refraction = loc("enable_refraction");
-		m_Loc.enable_indirect = loc("enable_indirect");
-		m_Loc.specular_albedo_lut = loc("specular_albedo_lut");
+	void RaytracerSystem::cache_gpu_uniform_locations(unsigned int program, GpuUniformLocs& l) {
+		auto loc = [&](const char* name) { return rlGetLocationUniform(program, name); };
+		l.cam_pos = loc("cam_pos");
+		l.cam_fwd = loc("cam_fwd");
+		l.cam_up = loc("cam_up");
+		l.cam_right = loc("cam_right");
+		l.cam_fov_scale = loc("cam_fov_scale");
+		l.frame_count = loc("frame_count");
+		l.total_frames = loc("total_frames");
+		l.max_bounces = loc("max_bounces");
+		l.row_offset = loc("row_offset");
+		l.num_point_lights = loc("num_point_lights");
+		l.num_dir_lights = loc("num_dir_lights");
+		l.num_emitters = loc("num_emitters");
+		l.ambient_strength = loc("ambient_strength");
+		l.sky_horizon = loc("sky_horizon");
+		l.sky_zenith = loc("sky_zenith");
+		l.sky_intensity = loc("sky_intensity");
+		l.exposure = loc("exposure");
+		l.aperture = loc("aperture");
+		l.focus_distance = loc("focus_distance");
+		l.firefly_clamp = loc("firefly_clamp");
+		l.soft_shadows = loc("soft_shadows");
+		l.enable_reflections = loc("enable_reflections");
+		l.enable_refraction = loc("enable_refraction");
+		l.enable_indirect = loc("enable_indirect");
+		l.specular_albedo_lut = loc("specular_albedo_lut");
+		l.debug_view = loc("debug_view");
+		l.debug_scale = loc("debug_scale");
+	}
+
+	bool RaytracerSystem::ensure_debug_program(DebugView view) {
+		DebugProgram& p = m_DebugPrograms[debug_program_index(view)];
+		if (p.id != 0) return true;
+		if (p.failed || m_ComputeShaderProgram == 0) return false;
+
+		// The shader's own source with the build's defines after its #version
+		// line (#line keeps the compiler's line numbers those of the file).
+		const char* defines = view == DebugView::Bounces
+			? "#define DEBUG_VIEWS\n#line 2\n"
+			: "#define DEBUG_VIEWS\n#define DEBUG_CAMERA_RAY\n#line 2\n";
+		std::string src = me::fs::read_text("engine://shaders/raytracer.comp");
+		const size_t eol = src.find('\n');
+		if (eol != std::string::npos) {
+			src.insert(eol + 1, defines);
+			const unsigned int cs = rlLoadShader(src.c_str(), RL_COMPUTE_SHADER);
+			if (cs != 0) p.id = rlLoadShaderProgramCompute(cs);
+		}
+		if (p.id == 0) {
+			p.failed = true;
+			me::logger::error("The compute shader's debug views build failed: the debug views render on the CPU");
+			return false;
+		}
+		cache_gpu_uniform_locations(p.id, p.loc);
+		return true;
 	}
 
 	void RaytracerSystem::create_specular_lut() {
@@ -192,6 +240,10 @@ namespace me::systems {
 		if (m_ComputeShaderProgram != 0) {
 			rlUnloadShaderProgram(m_ComputeShaderProgram);
 			m_ComputeShaderProgram = 0;
+		}
+		for (DebugProgram& p : m_DebugPrograms) {
+			if (p.id != 0) rlUnloadShaderProgram(p.id);
+			p = DebugProgram{}; // the next on_start may manage a failed one
 		}
 
 		// Delete SSBOs from VRAM
@@ -271,9 +323,11 @@ namespace me::systems {
 		// fresh because the scene has moved.
 		const bool saved_accumulate = accumulate;
 		const int  saved_target = preview_samples;
+		const DebugView saved_view = debug_view;
 		const int  samples = std::max(1, play_samples_per_frame);
 		accumulate = true;
 		preview_samples = samples;
+		debug_view = DebugView::Image; // a game shows its image
 
 		// With a locked pattern the per-pixel seed salt restarts identically
 		// every frame (it still varies across the N samples *within* a frame),
@@ -302,6 +356,7 @@ namespace me::systems {
 
 		accumulate = saved_accumulate;
 		preview_samples = saved_target;
+		debug_view = saved_view;
 	}
 
 	bool RaytracerSystem::focus_on_ray(me::Registry& /*registry*/, const Vector3& origin, const Vector3& dir) {
@@ -344,6 +399,46 @@ namespace me::systems {
 			if (lum > firefly_clamp) record.clamped = Vector3Scale(record.radiance, firefly_clamp / lum);
 		}
 		return record;
+	}
+
+	RaytracerSystem::PixelProbe RaytracerSystem::probe_pixel(const me::components::CameraComponent& camera,
+		const me::components::TransformComponent& cam_transform, int x, int y, int width, int height, int paths) {
+		PixelProbe probe;
+		if (m_BVH.empty() || width < 1 || height < 1 || x < 0 || y < 0 || x >= width || y >= height) return probe;
+
+		// Sample k's camera ray in a fresh accumulation, as inspect_pixel draws it.
+		const auto camera_ray = [&](int k, uint32_t& seed) {
+			seed = static_cast<uint32_t>(y * width + x) ^ pcg_mix(static_cast<uint32_t>(k) + seed_salt * 1000003u);
+			return generate_camera_ray(x, y, width, height, camera, cam_transform, static_cast<uint32_t>(k) + 1, seed);
+		};
+
+		// The first sample's camera ray: what it hits, and what that cost.
+		uint32_t seed = 0;
+		const me::raytracing::Ray ray = camera_ray(0, seed);
+		const Vector3 inv_dir = {
+			1.0f / (std::abs(ray.direction.x) > 1e-8f ? ray.direction.x : 1e-8f),
+			1.0f / (std::abs(ray.direction.y) > 1e-8f ? ray.direction.y : 1e-8f),
+			1.0f / (std::abs(ray.direction.z) > 1e-8f ? ray.direction.z : 1e-8f)
+		};
+		if (const auto hit = m_BVH.traverse(ray.origin, ray.direction, inv_dir, FLT_MAX, probe.cost)) {
+			probe.hit = true;
+			probe.entity = hit->entity;
+			probe.distance = hit->hit_distance;
+			probe.normal = hit->normal;
+			probe.base_color = hit->base_color;
+		}
+
+		// The bounces of the first `paths` samples' paths (none asked: no tracing).
+		probe.paths = std::max(0, paths);
+		int bounces = 0;
+		for (int k = 0; k < probe.paths; ++k) {
+			const me::raytracing::Ray path_ray = camera_ray(k, seed);
+			int rays = 0;
+			trace_ray(path_ray, 0, seed, true, Vector3{ 1.0f, 1.0f, 1.0f }, nullptr, &rays);
+			bounces += std::max(0, rays - 1);
+		}
+		if (probe.paths > 0) probe.bounces = static_cast<float>(bounces) / static_cast<float>(probe.paths);
+		return probe;
 	}
 
 	void RaytracerSystem::prepare_cpu_scene(me::Registry& registry) {
@@ -419,12 +514,17 @@ namespace me::systems {
 		}
 
 
-		if (current_backend == RenderBackend::GPU && m_ComputeShaderProgram != 0) {
+		// The GPU renders the debug views with its debug build of the shader,
+		// or leaves them to the CPU when that build failed.
+		const DebugView view = debug_view;
+		if (current_backend == RenderBackend::GPU && m_ComputeShaderProgram != 0 &&
+			(view == DebugView::Image || ensure_debug_program(view))) {
 			render_gpu_path(registry, camera, cam_transform);
 		} else {
 			std::vector<int> rows(m_Height);
 			std::iota(rows.begin(), rows.end(), 0);
 			const uint32_t frame_hash = pcg_mix(static_cast<uint32_t>(m_TotalFramesRendered) + seed_salt * 1000003u);
+			const float heat_scale = debug_scale();
 
 			std::for_each(std::execution::par_unseq, rows.begin(), rows.end(), [&](int y) {
 				for (int x = 0; x < m_Width; ++x) {
@@ -438,16 +538,21 @@ namespace me::systems {
 					me::raytracing::Ray ray = generate_camera_ray(x, y, m_Width, m_Height, camera, cam_transform, m_FrameCount, seed);
 
 					// Trace and accumulate.
-					Vector3 light = trace_ray(ray, 0, seed);
+					Vector3 light;
+					if (view == DebugView::Image) {
+						light = trace_ray(ray, 0, seed);
 
-					// Firefly clamp: cap one sample's brightness so rare ultra-bright paths
-					// don't leave permanent noise specks (0 disables).
-					if (firefly_clamp > 0.0f) {
-						float lum = 0.2126f * light.x + 0.7152f * light.y + 0.0722f * light.z;
-						if (lum > firefly_clamp) {
-							float s = firefly_clamp / lum;
-							light.x *= s; light.y *= s; light.z *= s;
+						// Firefly clamp: cap one sample's brightness so rare ultra-bright paths
+						// don't leave permanent noise specks (0 disables).
+						if (firefly_clamp > 0.0f) {
+							float lum = 0.2126f * light.x + 0.7152f * light.y + 0.0722f * light.z;
+							if (lum > firefly_clamp) {
+								float s = firefly_clamp / lum;
+								light.x *= s; light.y *= s; light.z *= s;
+							}
 						}
+					} else {
+						light = debug_sample(view, ray, seed);
 					}
 
 					m_AccumulationBuffer[index].x += light.x;
@@ -459,6 +564,11 @@ namespace me::systems {
 						m_AccumulationBuffer[index].y / static_cast<float>(m_FrameCount),
 						m_AccumulationBuffer[index].z / static_cast<float>(m_FrameCount)
 					};
+
+					if (view != DebugView::Image) {
+						m_PixelData[index] = debug_color(view, avg, heat_scale);
+						continue;
+					}
 
 					// ---- Tonemapping (ACES Filmic) ----
 					avg.x *= exposure;
@@ -736,8 +846,31 @@ namespace me::systems {
 		return direct;
 	}
 
+	Vector3 RaytracerSystem::debug_sample(DebugView view, const me::raytracing::Ray& ray, uint32_t& seed) {
+		using namespace me::raytracing;
+		if (view == DebugView::Bounces) {
+			int rays = 0;
+			trace_ray(ray, 0, seed, true, Vector3{ 1.0f, 1.0f, 1.0f }, nullptr, &rays);
+			return { static_cast<float>(std::max(0, rays - 1)), 0.0f, 0.0f };
+		}
+
+		// The others look at the camera ray's nearest hit only.
+		const Vector3 inv_dir = {
+			1.0f / (std::abs(ray.direction.x) > 1e-8f ? ray.direction.x : 1e-8f),
+			1.0f / (std::abs(ray.direction.y) > 1e-8f ? ray.direction.y : 1e-8f),
+			1.0f / (std::abs(ray.direction.z) > 1e-8f ? ray.direction.z : 1e-8f)
+		};
+		BvhCost cost;
+		const auto hit = m_BVH.traverse(ray.origin, ray.direction, inv_dir, FLT_MAX, cost);
+		if (view == DebugView::BvhCost) return { static_cast<float>(cost.total()), 0.0f, 0.0f };
+		if (!hit) return { 0.0f, 0.0f, 0.0f };
+		if (view == DebugView::Normals)
+			return { hit->normal.x * 0.5f + 0.5f, hit->normal.y * 0.5f + 0.5f, hit->normal.z * 0.5f + 0.5f };
+		return hit->base_color;
+	}
+
 	Vector3 RaytracerSystem::trace_ray(const me::raytracing::Ray& ray, int depth, uint32_t& seed, bool allow_emissive,
-		Vector3 throughput, me::raytracing::PathRecord* record) {
+		Vector3 throughput, me::raytracing::PathRecord* record, int* rays) {
 		using namespace me::raytracing;
 
 		// Hits 0..max_bounces are shaded, as in the GPU loop (bounce <= max_bounces):
@@ -746,6 +879,7 @@ namespace me::systems {
 			if (record) record->max_bounces = true;
 			return { 0.0f, 0.0f, 0.0f };
 		}
+		if (rays) ++*rays;
 
 		// The inspector's vertex for this ray, by index (deeper rays append theirs).
 		size_t vi = 0;
@@ -890,7 +1024,7 @@ namespace me::systems {
 
 			// Glass is specular: emitters seen through it or reflected in it count.
 			Vector3 found = trace_ray({ bounce_origin, bounce_dir }, depth + 1, seed, true,
-				Vector3Scale(next_throughput, survival), record);
+				Vector3Scale(next_throughput, survival), record, rays);
 			return { found.x * weight.x * survival, found.y * weight.y * survival, found.z * weight.z * survival };
 		}
 
@@ -957,7 +1091,7 @@ namespace me::systems {
 		// already took them through next event estimation (see direct_light).
 		const bool next_allow_emissive = specular && s.sharp;
 		Vector3 found = trace_ray({ shadow_origin, bounce_dir }, depth + 1, seed, next_allow_emissive,
-			Vector3Scale(next_throughput, survival), record);
+			Vector3Scale(next_throughput, survival), record, rays);
 
 		// ==========================================
 		// 6. COMBINE
@@ -1265,7 +1399,17 @@ namespace me::systems {
 
 	void RaytracerSystem::render_gpu_path(me::Registry& registry, const me::components::CameraComponent& camera, const me::components::TransformComponent& cam_transform) {
 
-		rlEnableShader(m_ComputeShaderProgram);
+		// The image's kernel, or the view's debug build (on_update made sure it exists).
+		const bool debug = debug_view != DebugView::Image;
+		const DebugProgram& dbg = m_DebugPrograms[debug_program_index(debug_view)];
+		const GpuUniformLocs& loc = debug ? dbg.loc : m_Loc;
+		rlEnableShader(debug ? dbg.id : m_ComputeShaderProgram);
+		if (debug) {
+			const int view = static_cast<int>(debug_view);
+			const float scale = debug_scale();
+			rlSetUniform(loc.debug_view, &view, RL_SHADER_UNIFORM_INT, 1);
+			rlSetUniform(loc.debug_scale, &scale, RL_SHADER_UNIFORM_FLOAT, 1);
+		}
 
 		// 1. Send Camera Uniforms (locations cached once at shader load — see
 		// cache_gpu_uniform_locations; this runs every frame in RT Play).
@@ -1277,16 +1421,16 @@ namespace me::systems {
 		Vector3 true_up = Vector3CrossProduct(right, fwd);
 		int max_b = max_bounces; // keep GPU in sync with the CPU / UI setting
 
-		rlSetUniform(m_Loc.cam_pos, &eye, RL_SHADER_UNIFORM_VEC3, 1);
-		rlSetUniform(m_Loc.cam_fwd, &fwd, RL_SHADER_UNIFORM_VEC3, 1);
-		rlSetUniform(m_Loc.cam_up, &true_up, RL_SHADER_UNIFORM_VEC3, 1);
-		rlSetUniform(m_Loc.cam_right, &right, RL_SHADER_UNIFORM_VEC3, 1);
-		rlSetUniform(m_Loc.cam_fov_scale, &fov_scale, RL_SHADER_UNIFORM_FLOAT, 1);
-		rlSetUniform(m_Loc.frame_count, &m_FrameCount, RL_SHADER_UNIFORM_UINT, 1);
+		rlSetUniform(loc.cam_pos, &eye, RL_SHADER_UNIFORM_VEC3, 1);
+		rlSetUniform(loc.cam_fwd, &fwd, RL_SHADER_UNIFORM_VEC3, 1);
+		rlSetUniform(loc.cam_up, &true_up, RL_SHADER_UNIFORM_VEC3, 1);
+		rlSetUniform(loc.cam_right, &right, RL_SHADER_UNIFORM_VEC3, 1);
+		rlSetUniform(loc.cam_fov_scale, &fov_scale, RL_SHADER_UNIFORM_FLOAT, 1);
+		rlSetUniform(loc.frame_count, &m_FrameCount, RL_SHADER_UNIFORM_UINT, 1);
 		// The shader hashes this into each pixel's seed; the salt shifts the streams.
 		const uint32_t seed_frame = m_TotalFramesRendered + seed_salt * 1000003u;
-		rlSetUniform(m_Loc.total_frames, &seed_frame, RL_SHADER_UNIFORM_UINT, 1);
-		rlSetUniform(m_Loc.max_bounces, &max_b, RL_SHADER_UNIFORM_INT, 1);
+		rlSetUniform(loc.total_frames, &seed_frame, RL_SHADER_UNIFORM_UINT, 1);
+		rlSetUniform(loc.max_bounces, &max_b, RL_SHADER_UNIFORM_INT, 1);
 
 		// 2. Bind SSBOs (binding numbers must match the shader)
 		// (GL 4.3 guarantees only 8 SSBO bindings, 0-7: the model BVHs take 0.)
@@ -1302,31 +1446,31 @@ namespace me::systems {
 		int num_point = (int)m_GPUPointLights.size();
 		int num_dir = (int)m_GPUDirLights.size();
 		int num_emit = (int)m_GPUEmitters.size();
-		rlSetUniform(m_Loc.num_point_lights, &num_point, RL_SHADER_UNIFORM_INT, 1);
-		rlSetUniform(m_Loc.num_dir_lights, &num_dir, RL_SHADER_UNIFORM_INT, 1);
-		rlSetUniform(m_Loc.num_emitters, &num_emit, RL_SHADER_UNIFORM_INT, 1);
+		rlSetUniform(loc.num_point_lights, &num_point, RL_SHADER_UNIFORM_INT, 1);
+		rlSetUniform(loc.num_dir_lights, &num_dir, RL_SHADER_UNIFORM_INT, 1);
+		rlSetUniform(loc.num_emitters, &num_emit, RL_SHADER_UNIFORM_INT, 1);
 
 		// Environment uniforms (sky gradient + ambient fill) — match the CPU path.
-		rlSetUniform(m_Loc.ambient_strength, &ambient_strength, RL_SHADER_UNIFORM_FLOAT, 1);
-		rlSetUniform(m_Loc.sky_horizon, &sky_horizon_color, RL_SHADER_UNIFORM_VEC3, 1);
-		rlSetUniform(m_Loc.sky_zenith, &sky_zenith_color, RL_SHADER_UNIFORM_VEC3, 1);
-		rlSetUniform(m_Loc.sky_intensity, &sky_intensity, RL_SHADER_UNIFORM_FLOAT, 1);
+		rlSetUniform(loc.ambient_strength, &ambient_strength, RL_SHADER_UNIFORM_FLOAT, 1);
+		rlSetUniform(loc.sky_horizon, &sky_horizon_color, RL_SHADER_UNIFORM_VEC3, 1);
+		rlSetUniform(loc.sky_zenith, &sky_zenith_color, RL_SHADER_UNIFORM_VEC3, 1);
+		rlSetUniform(loc.sky_intensity, &sky_intensity, RL_SHADER_UNIFORM_FLOAT, 1);
 
 		// Camera / lens uniforms (tonemap exposure + depth of field).
-		rlSetUniform(m_Loc.exposure, &exposure, RL_SHADER_UNIFORM_FLOAT, 1);
-		rlSetUniform(m_Loc.aperture, &aperture, RL_SHADER_UNIFORM_FLOAT, 1);
-		rlSetUniform(m_Loc.focus_distance, &focus_distance, RL_SHADER_UNIFORM_FLOAT, 1);
-		rlSetUniform(m_Loc.firefly_clamp, &firefly_clamp, RL_SHADER_UNIFORM_FLOAT, 1);
+		rlSetUniform(loc.exposure, &exposure, RL_SHADER_UNIFORM_FLOAT, 1);
+		rlSetUniform(loc.aperture, &aperture, RL_SHADER_UNIFORM_FLOAT, 1);
+		rlSetUniform(loc.focus_distance, &focus_distance, RL_SHADER_UNIFORM_FLOAT, 1);
+		rlSetUniform(loc.firefly_clamp, &firefly_clamp, RL_SHADER_UNIFORM_FLOAT, 1);
 
 		// Feature toggles (int 0/1) — must match the CPU integrator exactly.
 		int soft = enable_soft_shadows ? 1 : 0;
 		int refl = enable_reflections ? 1 : 0;
 		int refr = enable_refraction ? 1 : 0;
 		int indir = enable_indirect ? 1 : 0;
-		rlSetUniform(m_Loc.soft_shadows, &soft, RL_SHADER_UNIFORM_INT, 1);
-		rlSetUniform(m_Loc.enable_reflections, &refl, RL_SHADER_UNIFORM_INT, 1);
-		rlSetUniform(m_Loc.enable_refraction, &refr, RL_SHADER_UNIFORM_INT, 1);
-		rlSetUniform(m_Loc.enable_indirect, &indir, RL_SHADER_UNIFORM_INT, 1);
+		rlSetUniform(loc.soft_shadows, &soft, RL_SHADER_UNIFORM_INT, 1);
+		rlSetUniform(loc.enable_reflections, &refl, RL_SHADER_UNIFORM_INT, 1);
+		rlSetUniform(loc.enable_refraction, &refr, RL_SHADER_UNIFORM_INT, 1);
+		rlSetUniform(loc.enable_indirect, &indir, RL_SHADER_UNIFORM_INT, 1);
 
 		// 3. Bind the Output Texture
 		// We tell OpenGL: "Take m_OutputTexture, and let the Compute Shader write directly into its memory!"
@@ -1339,7 +1483,7 @@ namespace me::systems {
 		rlActiveTextureSlot(lut_unit);
 		rlEnableTexture(m_SpecularLutTexture);
 		rlActiveTextureSlot(0);
-		rlSetUniform(m_Loc.specular_albedo_lut, &lut_unit, RL_SHADER_UNIFORM_INT, 1);
+		rlSetUniform(loc.specular_albedo_lut, &lut_unit, RL_SHADER_UNIFORM_INT, 1);
 
 		// 4. DISPATCH — in horizontal row bands, never one giant dispatch.
 		// A single full-image dispatch at export resolutions (with high bounce
@@ -1357,7 +1501,7 @@ namespace me::systems {
 
 		for (int y = 0; y < m_Height; y += band_rows) {
 			int rows = std::min(band_rows, m_Height - y);
-			rlSetUniform(m_Loc.row_offset, &y, RL_SHADER_UNIFORM_INT, 1);
+			rlSetUniform(loc.row_offset, &y, RL_SHADER_UNIFORM_INT, 1);
 			rlComputeShaderDispatch(group_x, (unsigned int)std::ceil(rows / 8.0f), 1);
 		}
 		image_writes_barrier();

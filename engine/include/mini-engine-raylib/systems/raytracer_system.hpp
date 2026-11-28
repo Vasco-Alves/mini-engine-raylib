@@ -6,6 +6,7 @@
 #include <mini-engine-raylib/render/bvh.hpp>
 #include <mini-engine-raylib/render/gpu_types.hpp>
 #include <mini-engine-raylib/render/path_record.hpp>
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -25,6 +26,20 @@ namespace me::systems {
 	//          Noise-free at 1 sample, still has the "ray-traced" look.
 	//   Flat — direct light + hard shadows only. Fastest, flattest, zero noise.
 	enum class RenderQualityPreset { Full, Lite, Flat };
+
+	// What the Render view shows: the path-traced image, or one of the debug
+	// views that show what the tracer works with and how hard it works.
+	//   Normals — the direction the surface the camera ray hits faces, as a
+	//             colour (x, y, z → red, green, blue; 0.5 is zero)
+	//   Albedo  — that surface's base colour, without any light
+	//   BvhCost — the camera ray's BVH work: the nodes it enters plus the shapes
+	//             and triangles it tests (BvhCost in bvh.hpp), on the heat scale
+	//   Bounces — how many rays each path traces after the camera ray, on the
+	//             heat scale up to Max Bounces
+	// Each accumulates over samples like the image (which smooths its edges)
+	// and shows black where the camera ray hits nothing. The values match
+	// raytracer.comp's DEBUG_ constants.
+	enum class DebugView { Image = 0, Normals = 1, Albedo = 2, BvhCost = 3, Bounces = 4 };
 
 	class RaytracerSystem {
 	public:
@@ -49,6 +64,9 @@ namespace me::systems {
 		// The GPU backend can render: its compute shader built (OpenGL 4.3). When
 		// it can't, on_update renders on the CPU whatever current_backend says.
 		bool       gpu_ready() const { return m_ComputeShaderProgram != 0; }
+		// The GPU renders a debug view: its build of the compute shader exists
+		// (compiled when on_update first renders the view).
+		bool       gpu_debug_ready(DebugView view) const { return m_DebugPrograms[debug_program_index(view)].id != 0; }
 		// Returns false (and logs an error) when the file can't be written.
 		bool       export_to_png(const std::string& filepath);
 
@@ -66,6 +84,27 @@ namespace me::systems {
 		// render_realtime_frame or prepare_cpu_scene); changes nothing.
 		me::raytracing::PathRecord inspect_pixel(const me::components::CameraComponent& camera,
 			const me::components::TransformComponent& cam_transform, int x, int y, int width, int height, int sample = 0);
+
+		// What the debug views show at pixel (x, y) of a width x height image,
+		// in numbers: the editor's readout under the mouse, and the tests. The
+		// camera ray of the pixel's first sample (as a fresh accumulation takes
+		// it): what it hits and what finding it cost. And the mean bounces of
+		// the pixel's first `paths` samples (0: none traced, a single cheap BVH
+		// query in all). Traced on the CPU (the GPU counts
+		// the same BVH work and follows the same algorithm), from the scene as
+		// last built; changes nothing.
+		struct PixelProbe {
+			bool    hit = false;      // the camera ray hits a surface
+			uint32_t entity = 0;      // which one
+			float   distance = 0.0f;
+			Vector3 normal{};         // its normal, facing the camera (Normals)
+			Vector3 base_color{};     // its base colour, linear (Albedo)
+			me::raytracing::BvhCost cost{}; // the camera ray's BVH work (BVH Cost)
+			float   bounces = 0.0f;   // mean bounces after the camera ray (Bounces)
+			int     paths = 0;        // over this many paths
+		};
+		PixelProbe probe_pixel(const me::components::CameraComponent& camera,
+			const me::components::TransformComponent& cam_transform, int x, int y, int width, int height, int paths = 32);
 
 		// Builds what the CPU tracer reads (the BVH, the flattened lights)
 		// without touching the GPU: for tests and tools that trace on the CPU.
@@ -111,6 +150,20 @@ namespace me::systems {
 
 		// --- Lighting/Math Settings ---
 		int max_bounces = 3;
+
+		// --- Debug views (see DebugView) ---
+		// The view on_update renders; render_realtime_frame always renders the
+		// image. Restart the accumulation after changing it.
+		DebugView debug_view = DebugView::Image;
+		// BVH Cost: the count at the top of the heat scale (costlier rays look
+		// the same). At 50, simple shapes (3-10 tests) stay dark and a detailed
+		// model (25-60) lights up.
+		int bvh_cost_max = 50;
+		// The value at the top of the heat scale of the current view:
+		// bvh_cost_max, or max_bounces for Bounces.
+		float debug_scale() const {
+			return static_cast<float>(std::max(1, debug_view == DebugView::Bounces ? max_bounces : bvh_cost_max));
+		}
 
 		// --- Feature toggles (shared by both backends and exported games) ---
 		// Each off both removes work AND removes a noise source (when stochastic):
@@ -198,9 +251,15 @@ namespace me::systems {
 		// Event Estimation at the previous shading point), avoiding double-counting.
 		// `throughput` is the path weight up to this ray (the product of the
 		// earlier bounce weights): the Russian roulette decides from it.
-		// `record`, when given, receives a vertex for every ray (the path inspector).
+		// `record`, when given, receives a vertex for every ray (the path inspector);
+		// `rays`, when given, counts the rays the path traces (the Bounces view).
 		Vector3 trace_ray(const me::raytracing::Ray& ray, int depth, uint32_t& seed, bool allow_emissive = true,
-			Vector3 throughput = Vector3{ 1.0f, 1.0f, 1.0f }, me::raytracing::PathRecord* record = nullptr);
+			Vector3 throughput = Vector3{ 1.0f, 1.0f, 1.0f }, me::raytracing::PathRecord* record = nullptr,
+			int* rays = nullptr);
+
+		// One sample of a debug view for a camera ray, on the CPU: the value the
+		// view averages (store_debug in raytracer.comp does the same).
+		Vector3 debug_sample(DebugView view, const me::raytracing::Ray& ray, uint32_t& seed);
 
 		// Visibility along a shadow ray: colored transmittance reaching the light
 		// (zero if an opaque surface blocks it; tinted by any glass it crosses).
@@ -331,9 +390,24 @@ namespace me::systems {
 			int exposure = -1, aperture = -1, focus_distance = -1, firefly_clamp = -1;
 			int soft_shadows = -1, enable_reflections = -1, enable_refraction = -1, enable_indirect = -1;
 			int specular_albedo_lut = -1;
+			int debug_view = -1, debug_scale = -1; // the debug build only
 		};
 		GpuUniformLocs m_Loc{};
-		void cache_gpu_uniform_locations();
+		static void cache_gpu_uniform_locations(unsigned int program, GpuUniformLocs& loc);
+
+		// The debug views' builds of the compute shader (see raytracer.comp):
+		// [0] for the camera ray's views (Normals, Albedo, BVH Cost), [1] for
+		// Bounces. Each is compiled the first time one of its views is shown,
+		// so that the image's kernel carries none of their code. When one can't
+		// be built, on_update shows its views on the CPU.
+		struct DebugProgram {
+			unsigned int   id = 0;
+			bool           failed = false; // don't retry every frame
+			GpuUniformLocs loc{};
+		};
+		DebugProgram m_DebugPrograms[2];
+		static int debug_program_index(DebugView view) { return view == DebugView::Bounces ? 1 : 0; }
+		bool ensure_debug_program(DebugView view);
 	};
 
 } // namespace me::systems

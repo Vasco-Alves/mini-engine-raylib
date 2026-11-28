@@ -260,6 +260,12 @@ namespace editor {
 		// --- Sub-Systems ---
 		me::systems::RaytracerSystem m_Raytracer;
 
+		// A debug view chosen while its GPU shader still has to be compiled: it
+		// takes over a few frames later, so that the toast saying the window is
+		// about to freeze while it compiles is on screen first.
+		me::systems::DebugView m_PendingDebugView = me::systems::DebugView::Image;
+		int m_PendingDebugViewFrames = 0;
+
 		// Play mode renders through the path tracer (toolbar "RT" toggle, set in
 		// Edit mode). The raytracer starts/stops with play, renders one burst of
 		// samples per frame from the scene camera, and the viewport shows its

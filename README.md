@@ -38,6 +38,7 @@ Switching is one click on the toolbar; the viewport frame, toolbar badge and win
 
 - **Path tracer** (CPU and GPU compute backends with matching features): a GGX microfacet BRDF (metallic-roughness) sampled through its visible normals, next-event estimation, soft shadows from area lights, inverse-square falloff, glass with Fresnel + Beer–Lambert tinting (with per-material tint strength), depth of field with click-to-focus, exposure, firefly clamping, art-directable sky, ACES tonemapping, progressive accumulation.
 - **Path Inspector** — in Render mode, pick a pixel and see one of its paths drawn over the image (camera ray, bounces, shadow rays) with what happened at every vertex: the surface, the lights sampled, the bounce chosen and what each step added to the pixel.
+- **Debug views** — the Render viewport can show the surface normals, the base colours, the BVH's cost per camera ray or the number of bounces per path instead of the image, each with a key to its colours and, under the mouse, the numbers behind every pixel.
 - **RT Play** — flip the toolbar's "RT" toggle and Play mode renders through the path tracer in real time, built for retro/pixelated games: low internal resolution buys the per-frame samples, and a locked noise pattern turns residual grain into stable dithering. Export Game can ship the same renderer (`Raytraced renderer` checkbox).
 - **Feature toggles + quality presets** (Full / Lite / Flat) — turn off the *stochastic* features (indirect GI, soft shadows) and the image is noise-free at one sample per pixel, mirrors and sharp glass still intact, running at full framerate. The Flat preset (direct light + hard shadows) is a crisp, zero-noise renderer ideal for a simple game; presets and toggles ship with raytraced exports.
 - **Watchdog-safe GPU dispatch** — large frames render in row bands so heavy exports can't trigger an OS driver reset.
@@ -104,13 +105,13 @@ Presets use the Ninja generator. The editor builds as **`MiniEngine`** (plus the
 
 ### Tests
 
-Six headless tests — scene serialization round-trip, animation evaluation, the gameplay Lua API, physics events, the path tracer's GGX BRDF and the path inspector's recorded paths — are registered with CTest. After building a preset, run them with the matching test preset:
+Seven headless tests — scene serialization round-trip, animation evaluation, the gameplay Lua API, physics events, the path tracer's GGX BRDF, the path inspector's recorded paths and the debug views — are registered with CTest. After building a preset, run them with the matching test preset:
 
 ```bash
 ctest --preset x64-debug
 ```
 
-Four dev tools build alongside them but stay out of CTest: `shader_check` compiles the engine's shaders (it opens a brief GL window), `specular_albedo_lut` regenerates the path tracer's specular albedo table from its GGX lobe, `bvh_bench` times the path tracer's BVH against an exhaustive search over the same primitives, and `render_bench` renders a scene file headlessly through the path tracer, as *Export to PNG* does, and reports the time per sample on either backend (`render_bench scene.json out.png --samples 256 --backend cpu`; run it without arguments for the options). Run the benchmarks from a Release build: `out/build/x64-release/bin/`.
+Four dev tools build alongside them but stay out of CTest: `shader_check` compiles the engine's shaders (it opens a brief GL window), `specular_albedo_lut` regenerates the path tracer's specular albedo table from its GGX lobe, `bvh_bench` times the path tracer's BVH against an exhaustive search over the same primitives, and `render_bench` renders a scene file headlessly through the path tracer, as *Export to PNG* does, and reports the time per sample on either backend (`render_bench scene.json out.png --samples 256 --backend cpu`, `--view cost` for a debug view; run it without arguments for the options). Run the benchmarks from a Release build: `out/build/x64-release/bin/`.
 
 ## Running
 

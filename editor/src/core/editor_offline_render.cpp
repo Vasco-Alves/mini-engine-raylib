@@ -182,6 +182,9 @@ namespace editor {
 		if (ImGui::BeginPopupModal("Export Image", &m_ShowExportModal, ImGuiWindowFlags_NoResize)) {
 			ImGui::PushTextWrapPos(0.0f);
 			dim_text("Path-traces the current view at high resolution and saves a PNG in the project's renders/ folder.");
+			// A debug view exports as it is shown (Raytracer Settings > View).
+			if (m_Raytracer.debug_view != me::systems::DebugView::Image)
+				ImGui::TextColored(col::info, ICON_FA_CIRCLE_INFO "  The View is a debug view: it is what gets saved, not the image.");
 			ImGui::PopTextWrapPos();
 			ImGui::Spacing();
 

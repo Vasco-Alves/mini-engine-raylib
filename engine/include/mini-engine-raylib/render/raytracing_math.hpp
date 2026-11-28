@@ -210,4 +210,12 @@ namespace me::raytracing {
 	// False when the direction falls below the surface: the path ends there.
 	bool    brdf_sample(const Shading& s, float p_spec, uint32_t& seed, Vector3& l, Vector3& weight, bool& specular);
 
+	// --- Debug views ---
+	// The colour of a value on the heat scale of the BVH Cost and Bounces views:
+	// t from 0 (dark) to 1 (bright), clamped. A display colour, not a linear one.
+	// matplotlib's "inferno" map (Nathaniel Smith and Stefan van der Walt)
+	// sampled at nine points: brighter always means more, also in grey and to
+	// colour-blind eyes. raytracer.comp has the same table.
+	Vector3 heat_color(float t);
+
 } // namespace me::raytracing

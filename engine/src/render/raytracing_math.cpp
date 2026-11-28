@@ -454,4 +454,22 @@ namespace me::raytracing {
 		};
 	}
 
+	Vector3 heat_color(float t) {
+		// inferno at 0, 1/8, ..., 1 (entries 0, 32, ..., 224 and 255 of its table).
+		static constexpr Vector3 stops[9] = {
+			{ 0.001462f, 0.000466f, 0.013866f },
+			{ 0.129285f, 0.047293f, 0.290788f },
+			{ 0.341500f, 0.062325f, 0.429425f },
+			{ 0.540920f, 0.134729f, 0.415123f },
+			{ 0.735683f, 0.215906f, 0.330245f },
+			{ 0.894305f, 0.353399f, 0.193584f },
+			{ 0.978422f, 0.557937f, 0.034931f },
+			{ 0.974638f, 0.797692f, 0.206332f },
+			{ 0.988362f, 0.998364f, 0.644924f },
+		};
+		const float x = (t > 0.0f ? std::min(t, 1.0f) : 0.0f) * 8.0f; // NaN counts as 0
+		const int i = std::min(static_cast<int>(x), 7);
+		return Vector3Lerp(stops[i], stops[i + 1], x - static_cast<float>(i));
+	}
+
 } // namespace me::raytracing

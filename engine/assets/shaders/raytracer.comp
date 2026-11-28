@@ -92,6 +92,34 @@ uniform int   row_offset;     // first image row of this dispatch — the host s
                               // big frames into row bands so no single dispatch can
                               // outlive the OS GPU watchdog (TDR) at export sizes
 
+// --- Debug views ---
+// Besides the image's kernel (this file as is), the host builds two more from
+// it, each the first time one of its views is shown, so that the image's
+// kernel carries none of their code:
+//   DEBUG_VIEWS + DEBUG_CAMERA_RAY  Normals, Albedo, BVH Cost: the camera ray
+//                                   only, its BVH work counted
+//   DEBUG_VIEWS                     Bounces: the whole path, and how far it went
+// Two builds rather than one because the camera ray's compiles in a fraction
+// of a second, while the whole path tracer's takes several seconds the first
+// time (before the driver caches it): only Bounces waits for that.
+#ifdef DEBUG_VIEWS
+const int DEBUG_NORMALS  = 1; // the values of RaytracerSystem's DebugView
+const int DEBUG_ALBEDO   = 2;
+const int DEBUG_BVH_COST = 3;
+const int DEBUG_BOUNCES  = 4;
+uniform int   debug_view;
+uniform float debug_scale;    // the value at the top of the heat scale
+#endif
+#ifdef DEBUG_CAMERA_RAY
+int dbg_nodes = 0;            // the camera ray's BVH work: nodes entered,
+int dbg_primitives = 0;       // shapes and triangles tested (as BvhCost counts)
+#define COUNT_NODE() dbg_nodes++
+#define COUNT_PRIMITIVE() dbg_primitives++
+#else
+#define COUNT_NODE()
+#define COUNT_PRIMITIVE()
+#endif
+
 const float PI     = 3.14159265359;
 const float INV_PI = 0.31830988618;
 
@@ -258,6 +286,7 @@ bool traverse_blas(vec3 ro, vec3 rd, int blas_root, float max_t, out float best_
     while (top > 0) {
         GPUNode node = blas_nodes[stack[--top]];
         if (intersect_aabb(ro, inv_dir, node.bounds_min, node.bounds_max, best_t) >= 1e37) continue;
+        COUNT_NODE();
         // Descend along the nearer child, pushing the farther one, until a
         // leaf (or a node whose children both miss).
         bool at_leaf = true;
@@ -273,10 +302,12 @@ bool traverse_blas(vec3 ro, vec3 rd, int blas_root, float max_t, out float best_
             else if (tr < 1e37) next = r;
             else { at_leaf = false; break; }
             node = blas_nodes[next];
+            COUNT_NODE();
         }
         if (!at_leaf) continue;
         {
             for (uint i=node.left_child; i<node.left_child+node.count; i++) {
+                COUNT_PRIMITIVE();
                 float t;
                 if (intersect_triangle_mt(ro, rd, triangles[i].v0, triangles[i].v1, triangles[i].v2, t) && t < best_t) {
                     best_t=t; hit=true;
@@ -300,6 +331,7 @@ bool traverse_scene(Ray ray, float max_t, out HitInfo hit) {
     while (top > 0) {
         GPUNode node = tlas_nodes[stack[--top]];
         if (intersect_aabb(ro, inv_dir, node.bounds_min, node.bounds_max, best_t) >= 1e37) continue;
+        COUNT_NODE();
         // Descend along the nearer child, pushing the farther one, until a
         // leaf (or a node whose children both miss).
         bool at_leaf = true;
@@ -315,6 +347,7 @@ bool traverse_scene(Ray ray, float max_t, out HitInfo hit) {
             else if (tr < 1e37) next = r;
             else { at_leaf = false; break; }
             node = tlas_nodes[next];
+            COUNT_NODE();
         }
         if (!at_leaf) continue;
         {
@@ -322,12 +355,16 @@ bool traverse_scene(Ray ray, float max_t, out HitInfo hit) {
                 GPUPrimitive prim = primitives[pi];
                 float t; vec3 n; bool prim_hit = false;
 
+                // A shape is one test; a model counts through its own BVH.
                 if (prim.type == 0) {
+                    COUNT_PRIMITIVE();
                     prim_hit = intersect_sphere(ray, prim.inverse_model, prim.normal_matrix, t, n);
                 } else if (prim.type == 1) {
+                    COUNT_PRIMITIVE();
                     prim_hit = intersect_plane(ray, prim.inverse_model, prim.normal_matrix, t, n);
                     if (prim_hit && dot(n, ray.direction) > 0.0) n = -n;
                 } else if (prim.type == 2) {
+                    COUNT_PRIMITIVE();
                     prim_hit = intersect_cube(ray, prim.inverse_model, prim.normal_matrix, t, n);
                 } else if (prim.type == 3 && prim.blas_root_index >= 0) {
                     vec3 lo = rl_transform_point(prim.inverse_model, ray.origin);
@@ -681,6 +718,42 @@ vec3 compute_direct(vec3 shadow_origin, vec3 normal, vec3 view, vec3 base_color,
     return direct;
 }
 
+#ifdef DEBUG_VIEWS
+// ============================================================================
+// DEBUG VIEWS (RaytracerSystem::debug_sample and debug_color on the CPU)
+// ============================================================================
+// The heat scale: matplotlib's inferno at nine points (as heat_color in
+// raytracing_math.cpp), interpolated by a chain of mixes, each moving the
+// colour on to the next point once t passes it. A table indexed by each
+// thread's own t goes to local memory: it made the Bounces build twice as
+// slow, though it is read once per pixel (measured).
+vec3 heat_color(float t) {
+    float x = clamp(t, 0.0, 1.0) * 8.0;
+    vec3 c = mix(vec3(0.001462, 0.000466, 0.013866), vec3(0.129285, 0.047293, 0.290788), clamp(x, 0.0, 1.0));
+    c = mix(c, vec3(0.341500, 0.062325, 0.429425), clamp(x - 1.0, 0.0, 1.0));
+    c = mix(c, vec3(0.540920, 0.134729, 0.415123), clamp(x - 2.0, 0.0, 1.0));
+    c = mix(c, vec3(0.735683, 0.215906, 0.330245), clamp(x - 3.0, 0.0, 1.0));
+    c = mix(c, vec3(0.894305, 0.353399, 0.193584), clamp(x - 4.0, 0.0, 1.0));
+    c = mix(c, vec3(0.978422, 0.557937, 0.034931), clamp(x - 5.0, 0.0, 1.0));
+    c = mix(c, vec3(0.974638, 0.797692, 0.206332), clamp(x - 6.0, 0.0, 1.0));
+    return mix(c, vec3(0.988362, 0.998364, 0.644924), clamp(x - 7.0, 0.0, 1.0));
+}
+
+// Adds one sample of a view's value to the running sum, as the image's samples
+// are, and shows the average: normals as they are (the colour encodes the
+// direction), the base colour with the image's gamma, counts on the heat scale.
+void store_debug(ivec2 px, vec3 value) {
+    vec3 sum = value;
+    if (frame_count > 1u) sum += imageLoad(img_accum, px).rgb;
+    imageStore(img_accum, px, vec4(sum, 1.0));
+    vec3 avg = sum / float(frame_count);
+    vec3 c = avg;
+    if (debug_view == DEBUG_ALBEDO) c = sqrt(clamp(avg, 0.0, 1.0));
+    else if (debug_view != DEBUG_NORMALS) c = heat_color(avg.x / max(debug_scale, 1e-6));
+    imageStore(img_output, px, vec4(c, 1.0));
+}
+#endif
+
 // ============================================================================
 // ENTRY POINT
 // ============================================================================
@@ -722,6 +795,19 @@ void main() {
         ray.direction = normalize(focal_point - ray.origin);
     }
 
+#ifdef DEBUG_CAMERA_RAY
+    // Normals, albedo and BVH cost: what the camera ray finds (black where it
+    // finds nothing) or what finding it cost. This build leaves out the path.
+    HitInfo first;
+    bool found = traverse_scene(ray, 1e38, first);
+    vec3 value = vec3(0.0);
+    if (debug_view == DEBUG_BVH_COST) value = vec3(float(dbg_nodes + dbg_primitives));
+    else if (found && debug_view == DEBUG_NORMALS) value = first.normal * 0.5 + 0.5;
+    else if (found) value = materials[first.mat_index].base_color;
+    store_debug(pixel_coords, value);
+    return;
+#endif
+
     vec3 final_color = vec3(0.0);
     vec3 throughput  = vec3(1.0);
 
@@ -730,7 +816,9 @@ void main() {
     // because Next Event Estimation already counted that emitter directly.
     bool allow_emissive = true;
 
-    for (int bounce = 0; bounce <= max_bounces; bounce++) {
+    // Declared out of the loop for the Bounces view, which reads it after.
+    int bounce = 0;
+    for (; bounce <= max_bounces; bounce++) {
         HitInfo hit;
         if (!traverse_scene(ray, 1e38, hit)) {
             final_color += throughput * sample_sky(ray.direction);
@@ -837,6 +925,12 @@ void main() {
         }
     }
 
+#ifdef DEBUG_VIEWS
+    // Bounces: the rays the path traced after the camera ray. The loop leaves
+    // with `bounce` at the iteration whose ray was the last one, or one past
+    // max_bounces when it ran out.
+    store_debug(pixel_coords, vec3(float(min(bounce, max_bounces))));
+#else
     // Firefly clamp: cap a single sample's brightness so rare ultra-bright paths
     // don't leave permanent noise specks (0 disables).
     if (firefly_clamp > 0.0) {
@@ -857,4 +951,5 @@ void main() {
     vec3 c = sum / float(frame_count) * exposure;
     c = (c*(2.51*c+0.03)) / (c*(2.43*c+0.59)+0.14);
     imageStore(img_output, pixel_coords, vec4(sqrt(clamp(c, 0.0, 1.0)), 1.0));
+#endif
 }

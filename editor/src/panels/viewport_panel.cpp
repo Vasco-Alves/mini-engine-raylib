@@ -15,6 +15,7 @@
 #include <cctype>
 #include <cfloat>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <utility>
 #include <vector>
@@ -66,6 +67,136 @@ namespace editor {
 				};
 				t.position = position;
 			}
+		}
+
+		// The key to a debug view, in the viewport's bottom-left corner: what the
+		// view shows and what its colours mean (the heat scale's range, the
+		// normals' axes).
+		void draw_view_legend(ImDrawList* dl, ImVec2 origin, ImVec2 size, const me::systems::RaytracerSystem& rt) {
+			using me::systems::DebugView;
+			const DebugView view = rt.debug_view;
+			if (view == DebugView::Image) return;
+
+			const float s = ui::ui_scale();
+			const float pad = 8.0f * s;
+			const float gap = 4.0f * s;
+			const float line = ImGui::GetTextLineHeight();
+			const ImU32 text = ImGui::GetColorU32(ui::col::text);
+			const ImU32 dim = ImGui::GetColorU32(ui::col::text_dim);
+
+			const char* title = view == DebugView::Normals ? "Normals: the way each surface faces"
+				: view == DebugView::Albedo ? "Albedo: the base colour, without light"
+				: view == DebugView::BvhCost ? "BVH Cost: tests per camera ray"
+				: "Bounces per path, on average";
+			const bool heat = view == DebugView::BvhCost || view == DebugView::Bounces;
+
+			// The heat scale's ends: the cost at the top is that or more; the
+			// bounces stop at Max Bounces.
+			char hi[32] = "";
+			if (view == DebugView::BvhCost) std::snprintf(hi, sizeof(hi), "%d+", (int)rt.debug_scale());
+			else if (view == DebugView::Bounces) std::snprintf(hi, sizeof(hi), "%d = Max Bounces", (int)rt.debug_scale());
+
+			const float bar_h = 10.0f * s;
+			float w = ImGui::CalcTextSize(title).x;
+			float h = line;
+			if (heat) {
+				w = std::max(w, 180.0f * s);
+				h += gap + bar_h + gap + line;
+			} else if (view == DebugView::Normals) {
+				h += gap + line;
+			}
+
+			const ImVec2 p0 = { origin.x + 10.0f * s, origin.y + size.y - 10.0f * s - h - 2.0f * pad };
+			dl->AddRectFilled(p0, { p0.x + w + 2.0f * pad, p0.y + h + 2.0f * pad },
+				ImGui::GetColorU32(ui::col::alpha(ui::col::chrome, 0.85f)), 4.0f * s);
+
+			ImVec2 c = { p0.x + pad, p0.y + pad };
+			dl->AddText(c, text, title);
+			c.y += line + gap;
+
+			if (heat) {
+				const int segments = 32;
+				const float seg_w = w / segments;
+				for (int i = 0; i < segments; ++i) {
+					const Vector3 a = me::raytracing::heat_color((float)i / segments);
+					const Vector3 b = me::raytracing::heat_color((float)(i + 1) / segments);
+					const ImU32 ca = ImGui::ColorConvertFloat4ToU32(ImVec4(a.x, a.y, a.z, 1.0f));
+					const ImU32 cb = ImGui::ColorConvertFloat4ToU32(ImVec4(b.x, b.y, b.z, 1.0f));
+					dl->AddRectFilledMultiColor({ c.x + i * seg_w, c.y }, { c.x + (i + 1) * seg_w, c.y + bar_h }, ca, cb, cb, ca);
+				}
+				c.y += bar_h + gap;
+				dl->AddText(c, dim, "0");
+				dl->AddText({ c.x + w - ImGui::CalcTextSize(hi).x, c.y }, dim, hi);
+			} else if (view == DebugView::Normals) {
+				// A surface facing each axis, in the colour it shows.
+				struct Axis { const char* name; ImVec4 color; };
+				const Axis axes[] = {
+					{ "+X", { 1.0f, 0.5f, 0.5f, 1.0f } },
+					{ "+Y", { 0.5f, 1.0f, 0.5f, 1.0f } },
+					{ "+Z", { 0.5f, 0.5f, 1.0f, 1.0f } },
+				};
+				const float sq = line * 0.7f;
+				float x = c.x;
+				for (const Axis& a : axes) {
+					const float y = c.y + (line - sq) * 0.5f;
+					dl->AddRectFilled({ x, y }, { x + sq, y + sq }, ImGui::ColorConvertFloat4ToU32(a.color), 2.0f * s);
+					x += sq + gap;
+					dl->AddText({ x, c.y }, dim, a.name);
+					x += ImGui::CalcTextSize(a.name).x + 3.0f * gap;
+				}
+			}
+		}
+
+		// The numbers behind a debug view at the pixel under the mouse, as a
+		// tooltip: what the camera ray hits, what finding it cost, how many
+		// times the pixel's paths bounce.
+		void draw_view_readout(me::systems::RaytracerSystem& rt, const me::components::CameraComponent& camera,
+			const me::components::TransformComponent& cam_transform, ImVec2 origin, ImVec2 size) {
+			using me::systems::DebugView;
+			const DebugView view = rt.debug_view;
+			const int w = rt.get_width(), h = rt.get_height();
+			if (view == DebugView::Image || w < 1 || h < 1 || size.x <= 0.0f || size.y <= 0.0f) return;
+			const ImVec2 m = ImGui::GetMousePos();
+			const int x = (int)((m.x - origin.x) / size.x * (float)w);
+			const int y = (int)((m.y - origin.y) / size.y * (float)h);
+			if (x < 0 || y < 0 || x >= w || y >= h) return;
+
+			// Bounces is an average over paths; the others need the camera ray only.
+			const auto probe = rt.probe_pixel(camera, cam_transform, x, y, w, h, view == DebugView::Bounces ? 32 : 0);
+			if (!ImGui::BeginTooltip()) return;
+			if (probe.hit) {
+				const auto* tag = me::get_registry().try_get_component<me::components::TagComponent>(probe.entity);
+				ImGui::TextColored(ui::col::text_dim, "%s", tag && !tag->name.empty() ? tag->name.c_str() : "Unnamed object");
+			} else {
+				ImGui::TextColored(ui::col::text_dim, "The sky: the camera ray hits nothing");
+			}
+			switch (view) {
+			case DebugView::Normals:
+				if (probe.hit) ImGui::Text("Normal  %.2f  %.2f  %.2f", probe.normal.x, probe.normal.y, probe.normal.z);
+				break;
+			case DebugView::Albedo:
+				if (probe.hit) {
+					// Back to the colour as the material sets it (the tracer reads it as pow 2.2).
+					const auto srgb = [](float v) { return (int)std::lround(std::pow(std::clamp(v, 0.0f, 1.0f), 1.0f / 2.2f) * 255.0f); };
+					const int r = srgb(probe.base_color.x), g = srgb(probe.base_color.y), b = srgb(probe.base_color.z);
+					ImGui::ColorButton("##Albedo", ImVec4(r / 255.0f, g / 255.0f, b / 255.0f, 1.0f), ImGuiColorEditFlags_NoTooltip);
+					ImGui::SameLine();
+					ImGui::Text("Base colour  %d  %d  %d", r, g, b);
+				}
+				break;
+			case DebugView::BvhCost:
+				ImGui::Text("%d tests", probe.cost.total());
+				ImGui::TextColored(ui::col::text_dim, "%d BVH nodes entered, %d shapes and triangles tested",
+					probe.cost.nodes, probe.cost.primitives);
+				break;
+			case DebugView::Bounces:
+				ImGui::Text("%.2f bounces on average", probe.bounces);
+				ImGui::TextColored(ui::col::text_dim, "over %d paths through this pixel (Max Bounces %d)", probe.paths, rt.max_bounces);
+				break;
+			default:
+				break;
+			}
+			ImGui::EndTooltip();
 		}
 
 	} // namespace
@@ -191,9 +322,11 @@ namespace editor {
 			ImGui::EndDragDropTarget();
 		}
 
-		// The path inspector's path, over the path-traced image.
+		// The path inspector's path, over the path-traced image, and the key to a debug view.
 		if (is_render_mode && path_inspector)
 			path_inspector->draw_overlay(ImGui::GetWindowDrawList(), viewportPos, ImVec2(m_Bounds.x, m_Bounds.y), camera, cam_transform);
+		if (is_render_mode && raytracer)
+			draw_view_legend(ImGui::GetWindowDrawList(), viewportPos, ImVec2(m_Bounds.x, m_Bounds.y), *raytracer);
 
 		// Mode identity: frame the viewport in the mode's color so the editor state reads at a glance (green = playing, purple = rendering).
 		if (is_render_mode || is_play_mode) {
@@ -201,6 +334,10 @@ namespace editor {
 			ImGui::GetWindowDrawList()->AddRect(
 				ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), frame_col, 0.0f, 0, 3.0f);
 		}
+
+		// A debug view's numbers under the mouse (not while flying the camera).
+		if (is_render_mode && raytracer && ImGui::IsItemHovered() && !ImGui::IsMouseDown(ImGuiMouseButton_Right))
+			draw_view_readout(*raytracer, camera, cam_transform, viewportPos, ImVec2(m_Bounds.x, m_Bounds.y));
 
 		// ==========================================
 		// EDITOR TOOLS (gizmos + click-picking) — Edit mode only.

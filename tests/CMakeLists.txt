@@ -42,6 +42,13 @@ target_link_libraries(path_record_test PRIVATE engine raylib Jolt)
 
 add_test(NAME path_record COMMAND path_record_test)
 
+# Headless tests for the debug views: the heat scale, the BVH's counted query
+# and probe_pixel's normals, colours, costs and bounces (CPU tracer, no window).
+add_executable(debug_views_test debug_views.cpp)
+target_link_libraries(debug_views_test PRIVATE engine raylib Jolt)
+
+add_test(NAME debug_views COMMAND debug_views_test)
+
 # Dev tool: regenerates the specular albedo table in raytracing_math.cpp from
 # the GGX lobe itself; run it after changing the BRDF or its sampling
 # (specular_albedo_lut <repo root>). Writes files, so not in CTest.

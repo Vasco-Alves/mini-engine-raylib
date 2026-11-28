@@ -30,6 +30,9 @@
 //                        different seeds are independent: render a reference with
 //                        one seed and the images you compare to it with another,
 //                        or they share their first samples and look less noisy.
+//     --view V           what to render: image (default), normals, albedo, cost
+//                        (the BVH Cost view) or bounces, as Render mode's View
+//     --cost-max N       the BVH Cost view's scale: the cost shown brightest
 //
 // The GPU backend needs a GL 4.3 context, so the tool opens a hidden window and
 // is not registered with CTest. Time it in the Release build.
@@ -54,6 +57,7 @@
 #include <string>
 
 using Clock = std::chrono::steady_clock;
+using me::systems::DebugView;
 using me::systems::RenderBackend;
 
 #ifdef _WIN32
@@ -82,7 +86,8 @@ namespace {
 			"       [--backend cpu|gpu] [--exposure X] [--sky X] [--ambient X] [--no-gi]\n"
 			"       [--no-soft-shadows] [--no-reflections] [--no-refraction] [--game DIR]\n"
 			"       [--aperture X] [--focus D] [--camera X Y Z TX TY TZ [FOV]]\n"
-			"       [--rasterizer [--no-shadows] [--frames N]] [--rebuilds N] [--play N] [--seed N]\n");
+			"       [--rasterizer [--no-shadows] [--frames N]] [--rebuilds N] [--play N] [--seed N]\n"
+			"       [--view image|normals|albedo|cost|bounces] [--cost-max N]\n");
 	}
 
 	double ms_since(Clock::time_point t0) {
@@ -106,6 +111,8 @@ int main(int argc, char** argv) {
 	int rebuilds = 0;
 	int play_frames = 0;
 	unsigned int seed = 0;
+	DebugView view = DebugView::Image;
+	int cost_max = 0; // 0: keep the default
 	std::string game_dir;
 
 	// The editor's default view (EditorApp::m_EditorCamera / m_EditorCameraTransform).
@@ -143,6 +150,16 @@ int main(int argc, char** argv) {
 		else if (!std::strcmp(a, "--play")) play_frames = std::atoi(next());
 		else if (!std::strcmp(a, "--seed")) seed = (unsigned int)std::strtoul(next(), nullptr, 10);
 		else if (!std::strcmp(a, "--game")) game_dir = next();
+		else if (!std::strcmp(a, "--view")) {
+			const char* v = next();
+			if (!std::strcmp(v, "image")) view = DebugView::Image;
+			else if (!std::strcmp(v, "normals")) view = DebugView::Normals;
+			else if (!std::strcmp(v, "albedo")) view = DebugView::Albedo;
+			else if (!std::strcmp(v, "cost")) view = DebugView::BvhCost;
+			else if (!std::strcmp(v, "bounces")) view = DebugView::Bounces;
+			else { usage(); return 2; }
+		}
+		else if (!std::strcmp(a, "--cost-max")) cost_max = std::atoi(next());
 		else { usage(); return 2; }
 	}
 	if (width < 1 || height < 1 || samples < 1 || bounces < 1 || frames < 1) { usage(); return 2; }
@@ -217,6 +234,8 @@ int main(int argc, char** argv) {
 	rt.enable_soft_shadows = soft;
 	rt.enable_reflections = refl;
 	rt.enable_refraction = refr;
+	rt.debug_view = view;
+	if (cost_max > 0) rt.bvh_cost_max = cost_max;
 
 	rt.on_start(width, height);
 	if (backend == RenderBackend::GPU && rt.get_texture()->id == 0) {
@@ -281,6 +300,11 @@ int main(int argc, char** argv) {
 		RL_FREE(px);
 	}
 	double render_ms = ms_since(t0);
+	// Without its debug build the GPU leaves the debug views to the CPU.
+	if (backend == RenderBackend::GPU && view != DebugView::Image && !rt.gpu_debug_ready(view)) {
+		std::fprintf(stderr, "the GPU debug views are unavailable (raytracer.comp's DEBUG_VIEWS build failed)\n");
+		return 1;
+	}
 	rt.export_to_png(out);
 
 	if (rebuilds > 0) std::printf("rebuild %.3f ms (mean of %d)\n", rebuild_ms, rebuilds);

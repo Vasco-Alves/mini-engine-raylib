@@ -38,6 +38,23 @@ int main() {
 		unsigned int prog = rlLoadShaderProgramCompute(csId);
 		printf("SHADER_CHECK raytracer.comp: compiled_id=%u program_id=%u\n", csId, prog);
 		if (prog == 0) ok = false;
+
+		// ...and its two debug views builds, as RaytracerSystem::ensure_debug_program
+		// makes them: the defines after the #version line.
+		struct Build { const char* name; const char* defines; };
+		const Build builds[] = {
+			{ "DEBUG_VIEWS + DEBUG_CAMERA_RAY", "#define DEBUG_VIEWS\n#define DEBUG_CAMERA_RAY\n#line 2\n" },
+			{ "DEBUG_VIEWS", "#define DEBUG_VIEWS\n#line 2\n" },
+		};
+		for (const Build& b : builds) {
+			std::string debug = comp;
+			const size_t eol = debug.find('\n');
+			if (eol != std::string::npos) debug.insert(eol + 1, b.defines);
+			unsigned int dbgCs = rlLoadShader(debug.c_str(), RL_COMPUTE_SHADER);
+			unsigned int dbgProg = dbgCs != 0 ? rlLoadShaderProgramCompute(dbgCs) : 0;
+			printf("SHADER_CHECK raytracer.comp (%s): compiled_id=%u program_id=%u\n", b.name, dbgCs, dbgProg);
+			if (dbgProg == 0) ok = false;
+		}
 	}
 
 	// --- Vertex/fragment pairs: the forward renderer (instanced, with shadow

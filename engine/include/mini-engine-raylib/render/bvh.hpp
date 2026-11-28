@@ -23,6 +23,26 @@ namespace me::assets {
 
 namespace me::raytracing {
 
+	// The work of one nearest-hit query, for the BVH Cost debug view: the nodes
+	// it enters (those whose box the ray crosses, top-level and model BVHs
+	// alike) and the shapes and triangles it tests. A model counts through its
+	// own nodes and triangles. raytracer.comp counts the same things.
+	struct BvhCost {
+		int nodes = 0;
+		int primitives = 0;
+		void node() { ++nodes; }
+		void primitive() { ++primitives; }
+		int total() const { return nodes + primitives; }
+	};
+
+	namespace detail {
+		// What the queries count with when nobody asks: nothing (compiled away).
+		struct NoCost {
+			void node() {}
+			void primitive() {}
+		};
+	}
+
 	// ============================================================
 	// BLAS: Triangle BVH (Upgraded to an actual Tree!)
 	// ============================================================
@@ -94,6 +114,14 @@ namespace me::raytracing {
 		// that already has a hit elsewhere passes its distance to prune the walk.
 		bool intersect(const Vector3& local_origin, const Vector3& local_dir, float& out_t, Vector3& out_normal,
 			float max_t = FLT_MAX) const {
+			detail::NoCost none;
+			return intersect(local_origin, local_dir, out_t, out_normal, max_t, none);
+		}
+
+		// The same query, adding the nodes it enters and the triangles it tests to `cost`.
+		template <class Cost>
+		bool intersect(const Vector3& local_origin, const Vector3& local_dir, float& out_t, Vector3& out_normal,
+			float max_t, Cost& cost) const {
 			if (m_nodes.empty()) return false;
 
 			Vector3 inv_dir = {
@@ -116,11 +144,13 @@ namespace me::raytracing {
 				if (node.bounds.intersect(local_origin, inv_dir, closest_t) == FLT_MAX) {
 					continue;
 				}
+				cost.node();
 
 				if (node.is_leaf()) {
 					// We reached the bottom. Test the 1 or 2 triangles inside this tiny box.
 					for (uint32_t i = node.first_triangle; i < node.first_triangle + node.triangle_count; ++i) {
 						const Triangle& tri = m_triangles[m_triangle_indices[i]];
+						cost.primitive();
 						float t, u, v;
 						if (intersect_triangle(local_origin, local_dir, tri.v0, tri.v1, tri.v2, t, u, v)) {
 							if (t > 0.001f && t < closest_t) {
@@ -466,6 +496,19 @@ namespace me::raytracing {
 			const Vector3& dir,
 			const Vector3& inv_dir,
 			float           max_dist) const {
+			detail::NoCost none;
+			return traverse(origin, dir, inv_dir, max_dist, none);
+		}
+
+		// The same query, adding the nodes it enters and the shapes and
+		// triangles it tests to `cost` (the BVH Cost debug view).
+		template <class Cost>
+		std::optional<HitPayload> traverse(
+			const Vector3& origin,
+			const Vector3& dir,
+			const Vector3& inv_dir,
+			float           max_dist,
+			Cost&           cost) const {
 			if (m_nodes.empty()) return std::nullopt;
 
 			float    best_t = max_dist;
@@ -482,12 +525,13 @@ namespace me::raytracing {
 
 				if (node.bounds.intersect(origin, inv_dir, best_t) == FLT_MAX)
 					continue; // whole subtree is behind us or farther than best hit
+				cost.node();
 
 				if (node.is_leaf()) {
 					for (uint32_t i = node.first_triangle_index;
 						i < node.first_triangle_index + node.triangle_count; ++i) {
 						float t; Vector3 n;
-						if (test_primitive(m_prim_indices[i], origin, dir, best_t, t, n)) {
+						if (test_primitive(m_prim_indices[i], origin, dir, best_t, t, n, cost)) {
 							best_t = t;
 							best_n = n;
 							best_prim = m_prim_indices[i];
@@ -548,6 +592,7 @@ namespace me::raytracing {
 			uint32_t stack[64];
 			int      top = 0;
 			stack[top++] = 0;
+			detail::NoCost none;
 
 			while (top > 0) {
 				const BVHNode& node = m_nodes[stack[--top]];
@@ -558,7 +603,7 @@ namespace me::raytracing {
 						i < node.first_triangle_index + node.triangle_count; ++i) {
 						const uint32_t prim = m_prim_indices[i];
 						float t; Vector3 n;
-						if (!test_primitive(prim, origin, dir, max_dist, t, n)) continue;
+						if (!test_primitive(prim, origin, dir, max_dist, t, n, none)) continue;
 						if (m_prims[prim].surface.transmission <= 0.0f) return true;
 						glass = true;
 					}
@@ -696,17 +741,21 @@ namespace me::raytracing {
 		// ----------------------------------------------------------
 		// Primitive intersection: the distance and normal of a hit closer than
 		// max_dist. The normal points out of the surface (a plane's faces the
-		// ray); traverse() flips it for back faces.
+		// ray); traverse() flips it for back faces. A shape counts as one test
+		// in `cost`; a model, through its triangle BVH.
 		// ----------------------------------------------------------
+		template <class Cost>
 		bool test_primitive(
 			uint32_t       prim_idx,
 			const Vector3& origin,
 			const Vector3& dir,
 			float          max_dist,
 			float&         out_t,
-			Vector3&       out_normal) const {
+			Vector3&       out_normal,
+			Cost&          cost) const {
 			const Prim& prim = m_prims[prim_idx];
 			float t_hit = FLT_MAX;
+			if (prim.kind != Prim::Kind::Model && prim.kind != Prim::Kind::None) cost.primitive();
 
 			switch (prim.kind) {
 			case Prim::Kind::Sphere: {
@@ -760,7 +809,7 @@ namespace me::raytracing {
 				float t_local;
 				Vector3 n;
 				// The best hit so far, in model units, prunes the triangle walk.
-				if (!prim.blas->intersect(lo, ld, t_local, n, max_dist * scale)) return false;
+				if (!prim.blas->intersect(lo, ld, t_local, n, max_dist * scale, cost)) return false;
 				// The exact world distance, from the hit point brought back to world space.
 				const Vector3 world_hit = Vector3Transform(Vector3Add(lo, Vector3Scale(ld, t_local)), prim.world);
 				t_hit = Vector3Distance(origin, world_hit);
