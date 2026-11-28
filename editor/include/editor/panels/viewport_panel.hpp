@@ -9,6 +9,7 @@
 #include "editor/core/icommands.hpp"
 
 namespace me::systems { class RaytracerSystem; }
+namespace editor { class PathInspectorPanel; }
 
 namespace editor {
 
@@ -32,7 +33,9 @@ namespace editor {
 			Texture2D* raytraced_texture,
 			bool is_render_mode,
 			bool is_play_mode,
-			me::systems::RaytracerSystem* raytracer
+			me::systems::RaytracerSystem* raytracer,
+			// Render mode: picks pixels and draws their path over the image.
+			PathInspectorPanel* path_inspector = nullptr
 		);
 
 		bool is_focused() const { return m_IsFocused; }

@@ -35,6 +35,13 @@ target_link_libraries(brdf_test PRIVATE engine raylib Jolt)
 
 add_test(NAME brdf COMMAND brdf_test)
 
+# Headless tests for the path inspector: a recorded path adds up to its sample,
+# lands where it should and samples the lights (CPU tracer, no window or GPU).
+add_executable(path_record_test path_record.cpp)
+target_link_libraries(path_record_test PRIVATE engine raylib Jolt)
+
+add_test(NAME path_record COMMAND path_record_test)
+
 # Dev tool: regenerates the specular albedo table in raytracing_math.cpp from
 # the GGX lobe itself; run it after changing the BRDF or its sampling
 # (specular_albedo_lut <repo root>). Writes files, so not in CTest.

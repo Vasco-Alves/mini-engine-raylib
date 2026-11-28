@@ -5,6 +5,7 @@
 #include <mini-engine-raylib/ecs/components.hpp>
 #include <mini-engine-raylib/render/bvh.hpp>
 #include <mini-engine-raylib/render/gpu_types.hpp>
+#include <mini-engine-raylib/render/path_record.hpp>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -54,6 +55,21 @@ namespace me::systems {
 		// Sets focus_distance from the nearest scene hit along a ray (click-to-focus).
 		// Returns true if something was hit. Requires the BVH (built in render mode).
 		bool focus_on_ray(me::Registry& registry, const Vector3& origin, const Vector3& dir);
+
+		// The path inspector: re-traces sample `sample` of pixel (x, y) of a
+		// width x height image on the CPU and records every step of its path
+		// (where each ray lands, what the surface does with it, each light sample
+		// and its shadow ray, what each vertex adds to the pixel). The GPU backend
+		// follows the same algorithm with its own random numbers, so this is a
+		// path the image is made of, not necessarily one of the exact samples on
+		// screen. Uses the scene as last built (reset_accumulation,
+		// render_realtime_frame or prepare_cpu_scene); changes nothing.
+		me::raytracing::PathRecord inspect_pixel(const me::components::CameraComponent& camera,
+			const me::components::TransformComponent& cam_transform, int x, int y, int width, int height, int sample = 0);
+
+		// Builds what the CPU tracer reads (the BVH, the flattened lights)
+		// without touching the GPU: for tests and tools that trace on the CPU.
+		void prepare_cpu_scene(me::Registry& registry);
 
 		// Pass the registry so the BVH can be rebuilt whenever the scene changes.
 		// Passing nullptr just resets the frame counter without a rebuild
@@ -182,8 +198,9 @@ namespace me::systems {
 		// Event Estimation at the previous shading point), avoiding double-counting.
 		// `throughput` is the path weight up to this ray (the product of the
 		// earlier bounce weights): the Russian roulette decides from it.
+		// `record`, when given, receives a vertex for every ray (the path inspector).
 		Vector3 trace_ray(const me::raytracing::Ray& ray, int depth, uint32_t& seed, bool allow_emissive = true,
-			Vector3 throughput = Vector3{ 1.0f, 1.0f, 1.0f });
+			Vector3 throughput = Vector3{ 1.0f, 1.0f, 1.0f }, me::raytracing::PathRecord* record = nullptr);
 
 		// Visibility along a shadow ray: colored transmittance reaching the light
 		// (zero if an opaque surface blocks it; tinted by any glass it crosses).
@@ -191,7 +208,9 @@ namespace me::systems {
 
 		// Light from the point, directional and emissive lights that a surface
 		// point reflects toward the viewer (shadows included, through its BRDF).
-		Vector3 direct_light(const me::raytracing::Shading& s, const Vector3& shadow_origin, uint32_t& seed);
+		// `shadows`, when given, receives every light sample that got a shadow ray.
+		Vector3 direct_light(const me::raytracing::Shading& s, const Vector3& shadow_origin, uint32_t& seed,
+			std::vector<me::raytracing::ShadowSample>* shadows = nullptr);
 
 		// Evaluates the art-directable sky gradient (horizon -> zenith -> intensity).
 		// Used both as the background for escaping rays and as the ambient source.

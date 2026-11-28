@@ -497,6 +497,9 @@ namespace editor {
 		// RT Play; passing nullptr shows the regular viewport texture.
 		bool show_rt_view = is_rendering || (m_SceneState == SceneState::Play && m_RaytracePlayMode);
 
+		if (is_rendering && panels.path_inspector)
+			m_PathInspectorPanel.on_imgui_render(m_Raytracer, m_EditorCamera, m_EditorCameraTransform);
+
 		m_ViewportPanel.on_imgui_render(
 			m_EditorCameraTransform,
 			m_EditorCamera,
@@ -507,7 +510,8 @@ namespace editor {
 			show_rt_view ? m_Raytracer.get_texture() : nullptr,
 			is_rendering,                         // Pass the state boolean
 			m_SceneState == SceneState::Play,     // For the mode-colored frame
-			&m_Raytracer                          // For click-to-focus (DoF)
+			&m_Raytracer,                         // For click-to-focus (DoF)
+			is_rendering && panels.path_inspector ? &m_PathInspectorPanel : nullptr
 		);
 
 		// ==========================================
@@ -1006,7 +1010,8 @@ namespace editor {
 			return nlohmann::json{
 				{"hierarchy", p.hierarchy}, {"inspector", p.inspector},
 				{"browser", p.browser}, {"console", p.console},
-				{"animation", p.animation}, {"raytracer_settings", p.raytracer_settings}
+				{"animation", p.animation}, {"raytracer_settings", p.raytracer_settings},
+				{"path_inspector", p.path_inspector}
 			};
 			};
 		pj["panels_edit"] = write_panels(m_PanelsEdit);
@@ -1336,6 +1341,7 @@ namespace editor {
 						p.console = pj.value("console", p.console);
 						p.animation = pj.value("animation", p.animation);
 						p.raytracer_settings = pj.value("raytracer_settings", p.raytracer_settings);
+						p.path_inspector = pj.value("path_inspector", p.path_inspector);
 						};
 					if (dj.contains("panels_edit"))   read_defaults(m_PanelsEdit, dj["panels_edit"]);
 					if (dj.contains("panels_render")) read_defaults(m_PanelsRender, dj["panels_render"]);
@@ -1367,6 +1373,7 @@ namespace editor {
 					p.console = pj.value("console", p.console);
 					p.animation = pj.value("animation", p.animation);
 					p.raytracer_settings = pj.value("raytracer_settings", p.raytracer_settings);
+					p.path_inspector = pj.value("path_inspector", p.path_inspector);
 					};
 				if (j.contains("panels_edit"))   read_panels(m_PanelsEdit, j["panels_edit"]);
 				if (j.contains("panels_render")) read_panels(m_PanelsRender, j["panels_render"]);
@@ -1393,7 +1400,8 @@ namespace editor {
 			return nlohmann::json{
 				{"hierarchy", p.hierarchy}, {"inspector", p.inspector},
 				{"browser", p.browser}, {"console", p.console},
-				{"animation", p.animation}, {"raytracer_settings", p.raytracer_settings}
+				{"animation", p.animation}, {"raytracer_settings", p.raytracer_settings},
+				{"path_inspector", p.path_inspector}
 			};
 			};
 		j["panels_edit"] = write_panels(m_PanelsEdit);
@@ -1543,8 +1551,10 @@ namespace editor {
 				changed |= ImGui::MenuItem("Content Browser", nullptr, &p.browser);
 				changed |= ImGui::MenuItem("Console", nullptr, &p.console);
 				changed |= ImGui::MenuItem("Animation", nullptr, &p.animation);
-				if (m_SceneState == SceneState::Render)
+				if (m_SceneState == SceneState::Render) {
 					changed |= ImGui::MenuItem("Raytracer Settings", nullptr, &p.raytracer_settings);
+					changed |= ImGui::MenuItem("Path Inspector", nullptr, &p.path_inspector);
+				}
 				if (changed) save_engine_config();
 
 				ImGui::EndMenu();
@@ -1587,6 +1597,7 @@ namespace editor {
 	}
 
 	void EditorApp::exit_render_mode() {
+		m_PathInspectorPanel.clear();
 		m_Raytracer.on_stop();           // free the VRAM and vectors
 		m_SceneState = SceneState::Edit;
 		apply_frame_pacing();            // re-cap to the monitor refresh

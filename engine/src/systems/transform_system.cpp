@@ -87,8 +87,10 @@ namespace me::systems {
 	}
 
 	void transform_update() {
-		auto& reg = me::get_registry();
+		transform_update(me::get_registry());
+	}
 
+	void transform_update(me::Registry& reg) {
 		Matrix identity = MatrixIdentity();
 		s_visited.clear();
 

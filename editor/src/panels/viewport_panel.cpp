@@ -1,4 +1,5 @@
 #include "editor/panels/viewport_panel.hpp"
+#include "editor/panels/path_inspector_panel.hpp"
 #include "editor/core/spawn.hpp"
 #include "editor/ui/toast.hpp"
 #include "editor/ui/ui.hpp"
@@ -157,7 +158,7 @@ namespace editor {
 		}
 	}
 
-	void ViewportPanel::on_imgui_render(me::components::TransformComponent& cam_transform, me::components::CameraComponent& camera, me::Entity selected_entity, const std::vector<me::entity::entity_id>& selection_roots, int gizmo_type, editor::CommandHistory& command_history, Texture2D* raytraced_texture, bool is_render_mode, bool is_play_mode, me::systems::RaytracerSystem* raytracer) {
+	void ViewportPanel::on_imgui_render(me::components::TransformComponent& cam_transform, me::components::CameraComponent& camera, me::Entity selected_entity, const std::vector<me::entity::entity_id>& selection_roots, int gizmo_type, editor::CommandHistory& command_history, Texture2D* raytraced_texture, bool is_render_mode, bool is_play_mode, me::systems::RaytracerSystem* raytracer, PathInspectorPanel* path_inspector) {
 		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2{ 0, 0 });
 		ImGui::Begin("Scene View");
 
@@ -189,6 +190,10 @@ namespace editor {
 			}
 			ImGui::EndDragDropTarget();
 		}
+
+		// The path inspector's path, over the path-traced image.
+		if (is_render_mode && path_inspector)
+			path_inspector->draw_overlay(ImGui::GetWindowDrawList(), viewportPos, ImVec2(m_Bounds.x, m_Bounds.y), camera, cam_transform);
 
 		// Mode identity: frame the viewport in the mode's color so the editor state reads at a glance (green = playing, purple = rendering).
 		if (is_render_mode || is_play_mode) {
@@ -349,8 +354,13 @@ namespace editor {
 			Vector2 rel_mouse = { mouse_pos.x - viewportPos.x, mouse_pos.y - viewportPos.y };
 
 			if (rel_mouse.x >= 0 && rel_mouse.x <= m_Bounds.x && rel_mouse.y >= 0 && rel_mouse.y <= m_Bounds.y) {
-				const Ray ray = mouse_ray({ viewportPos.x, viewportPos.y }, cam_transform, camera);
-				raytracer->focus_on_ray(me::get_registry(), ray.position, ray.direction);
+				if (path_inspector && path_inspector->picking()) {
+					// The path inspector is picking: this pixel's path, not the focus.
+					path_inspector->pick(rel_mouse.x / m_Bounds.x, rel_mouse.y / m_Bounds.y);
+				} else {
+					const Ray ray = mouse_ray({ viewportPos.x, viewportPos.y }, cam_transform, camera);
+					raytracer->focus_on_ray(me::get_registry(), ray.position, ray.direction);
+				}
 			}
 		}
 
