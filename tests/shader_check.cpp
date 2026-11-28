@@ -1,6 +1,6 @@
 // Compiles the engine's shaders exactly like the runtime does — the raytracer
-// compute shader (as RaytracerSystem::on_start) and the lighting vertex/fragment
-// pair (as render::init) — and reports whether they link. Compute shaders need a
+// compute shader (as RaytracerSystem::on_start) and the lighting and depth
+// vertex/fragment pairs (as render::init) — and reports whether they link. Compute shaders need a
 // GL 4.3 context, so this briefly opens a tiny window. Run from a directory that
 // contains assets/shaders/.
 //
@@ -40,18 +40,22 @@ int main() {
 		if (prog == 0) ok = false;
 	}
 
-	// --- Lighting vertex/fragment pair (the forward renderer + shadow sampling) ---
-	std::string vs = read_text("assets/shaders/lighting.vs");
-	std::string fs = read_text("assets/shaders/lighting.fs");
-	if (vs.empty() || fs.empty()) {
-		printf("SHADER_CHECK_FAIL: could not read assets/shaders/lighting.vs/.fs\n");
-		ok = false;
-	} else {
-		Shader lighting = LoadShaderFromMemory(vs.c_str(), fs.c_str());
+	// --- Vertex/fragment pairs: the forward renderer (instanced, with shadow
+	// sampling) and its shadow-map depth pass ---
+	for (const char* name : { "lighting", "depth" }) {
+		const std::string base = std::string("assets/shaders/") + name;
+		std::string vs = read_text((base + ".vs").c_str());
+		std::string fs = read_text((base + ".fs").c_str());
+		if (vs.empty() || fs.empty()) {
+			printf("SHADER_CHECK_FAIL: could not read %s.vs/.fs\n", base.c_str());
+			ok = false;
+			continue;
+		}
+		Shader shader = LoadShaderFromMemory(vs.c_str(), fs.c_str());
 		// raylib falls back to the default shader when compilation/link fails.
-		printf("SHADER_CHECK lighting: program_id=%u (default=%u)\n", lighting.id, rlGetShaderIdDefault());
-		if (lighting.id == 0 || lighting.id == rlGetShaderIdDefault()) ok = false;
-		else UnloadShader(lighting);
+		printf("SHADER_CHECK %s: program_id=%u (default=%u)\n", name, shader.id, rlGetShaderIdDefault());
+		if (shader.id == 0 || shader.id == rlGetShaderIdDefault()) ok = false;
+		else UnloadShader(shader);
 	}
 
 	printf(ok ? "SHADER_CHECK_OK\n" : "SHADER_CHECK_FAIL\n");

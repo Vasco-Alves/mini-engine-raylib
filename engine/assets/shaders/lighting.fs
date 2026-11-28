@@ -5,6 +5,8 @@ in vec3 fragPosition;
 in vec2 fragTexCoord;
 in vec4 fragColor;
 in vec3 fragNormal;
+flat in vec4 fragAlbedo;    // MaterialComponent albedo
+flat in vec4 fragMaterial;  // roughness, metallic, emission, has a material (0/1)
 
 out vec4 finalColor;
 
@@ -15,11 +17,9 @@ uniform vec4      colDiffuse;
 // ── Custom uniforms ─────────────────────────────────────────────────────────
 uniform vec3 viewPos;
 
-uniform int   useMaterial;
-uniform vec4  matAlbedo;
-uniform float matRoughness;
-uniform float matMetallic;
-uniform float matEmission;
+// Lighting off (the editor's toggle): flat colour, as raylib's default shader
+// draws it.
+uniform int unlit;
 
 #define MAX_LIGHTS 8
 struct Light {
@@ -157,18 +157,23 @@ vec3 aces_tonemap(vec3 x) {
 void main() {
     vec4 texelColor = texture(texture0, fragTexCoord);
 
+    if (unlit == 1) {
+        finalColor = texelColor * colDiffuse * fragColor;
+        return;
+    }
+
     // ── Resolve material properties ─────────────────────────
     vec3  baseColor;
     float roughness;
     float metallic;
     float emissionPower;
 
-    if (useMaterial == 1) {
+    if (fragMaterial.w > 0.5) {
         // MaterialComponent overrides shape color (matches raytracer)
-        baseColor     = matAlbedo.rgb * texelColor.rgb;
-        roughness     = clamp(matRoughness, 0.04, 1.0);
-        metallic      = clamp(matMetallic,  0.0,  1.0);
-        emissionPower = matEmission;
+        baseColor     = fragAlbedo.rgb * texelColor.rgb;
+        roughness     = clamp(fragMaterial.x, 0.04, 1.0);
+        metallic      = clamp(fragMaterial.y, 0.0,  1.0);
+        emissionPower = fragMaterial.z;
     } else {
         // Fallback: use vertex/shape color
         baseColor     = fragColor.rgb * colDiffuse.rgb * texelColor.rgb;
