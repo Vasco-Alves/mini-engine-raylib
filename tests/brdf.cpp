@@ -146,8 +146,11 @@ namespace {
 		std::printf("[brdf] specular albedo table: worst error %.3f\n", worst);
 	}
 
-	// A white surface never reflects more than it receives, at any roughness,
-	// metalness or angle (single-scattering GGX loses some light when rough).
+	// White furnace: a white surface never reflects more than it receives, at
+	// any roughness, metalness or angle, and a white metal or non-metal
+	// reflects all of it (the multiple-scattering compensation gives back what
+	// single-scattering GGX loses; a half-metal loses half its diffuse part by
+	// design).
 	void test_energy() {
 		for (float roughness : { 0.0f, 0.1f, 0.25f, 0.5f, 0.75f, 1.0f }) {
 			for (float metallic : { 0.0f, 0.5f, 1.0f }) {
@@ -163,8 +166,10 @@ namespace {
 					}
 					albedo /= n;
 					check(albedo <= 1.02, "a white surface reflects at most what it receives", albedo, 1.0);
-					// (Rough GGX at grazing angles loses much of it: only gross errors fail here.)
-					check(albedo >= 0.3, "a white surface reflects a good part of the light", albedo, 0.3);
+					if (metallic != 0.5f)
+						check(albedo >= 0.98, "a white metal or non-metal reflects all the light", albedo, 1.0);
+					else
+						check(albedo >= 0.5, "a white half-metal reflects at least half the light", albedo, 0.5);
 				}
 			}
 		}

@@ -491,10 +491,29 @@ vec3 specular_f0(vec3 base_color, float metallic) {
 // edge-on. (Held in the shader as a constant array, the table made the kernel
 // 2.7x slower: every thread indexed it differently.)
 const float SPECULAR_LUT_SIZE = 32.0;
-vec3 specular_albedo(vec3 f0, float n_v, float roughness) {
+vec2 specular_albedo_terms(float n_v, float roughness) {
     vec2 uv = vec2(n_v, (clamp(roughness, 0.0, 1.0) * (SPECULAR_LUT_SIZE - 1.0) + 0.5) / SPECULAR_LUT_SIZE);
-    vec2 ab = textureLod(specular_albedo_lut, uv, 0.0).rg;
-    return clamp(f0 * ab.x + ab.y, 0.0, 1.0);
+    return textureLod(specular_albedo_lut, uv, 0.0).rg;
+}
+
+// Multiple-scattering compensation (Turquin 2019): single-scattering GGX loses
+// the light that bounces between microfacets more than once (up to 70% for a
+// white metal at roughness 1), so the lobe is scaled by 1 + F0 (1 - E1) / E1,
+// E1 = A + B being the albedo of a white lobe: a white lobe then reflects all
+// the light, and rough metals keep their brightness.
+vec3 multiple_scattering(vec3 f0, vec2 ab) {
+    float white = max(ab.x + ab.y, 1e-4);
+    return vec3(1.0) + f0 * ((1.0 - white) / white);
+}
+
+// The specular lobe's albedo, compensation included.
+vec3 compensated_albedo(vec3 f0, vec2 ab, vec3 ms) {
+    return clamp((f0 * ab.x + ab.y) * ms, 0.0, 1.0);
+}
+
+vec3 specular_albedo(vec3 f0, float n_v, float roughness) {
+    vec2 ab = specular_albedo_terms(n_v, roughness);
+    return compensated_albedo(f0, ab, multiple_scattering(f0, ab));
 }
 
 // The Lambert lobe's albedo: the base colour times what the specular lobe
@@ -513,7 +532,9 @@ vec3 brdf_eval(vec3 n, vec3 v, vec3 base_color, float roughness, float metallic,
     if (n_l <= 0.0) return vec3(0.0);
     float n_v = max(dot(n, v), 1e-4);
     vec3 f0 = specular_f0(base_color, metallic);
-    vec3 f = diffuse_albedo(base_color, metallic, f0, n_v, roughness) * INV_PI;
+    vec2 ab = specular_albedo_terms(n_v, roughness);
+    vec3 ms = multiple_scattering(f0, ab);
+    vec3 f = base_color * (vec3(1.0) - compensated_albedo(f0, ab, ms)) * ((1.0 - clamp(metallic, 0.0, 1.0)) * INV_PI);
     float alpha = ggx_alpha(roughness);
     float spec_alpha = delta_light ? max(alpha, SHARP_ALPHA) : (roughness < SHARP_ROUGHNESS ? 0.0 : alpha);
     if (spec_alpha > 0.0) {
@@ -521,7 +542,7 @@ vec3 brdf_eval(vec3 n, vec3 v, vec3 base_color, float roughness, float metallic,
         float n_h = max(dot(n, h), 0.0);
         float v_h = max(dot(v, h), 0.0);
         float spec = ggx_D(n_h, spec_alpha) * smith_G1(n_v, spec_alpha) * smith_G1(n_l, spec_alpha) / (4.0 * n_v * n_l);
-        f += fresnel_schlick(v_h, f0) * spec;
+        f += fresnel_schlick(v_h, f0) * ms * spec;
     }
     return f;
 }
@@ -538,7 +559,9 @@ bool brdf_sample(vec3 n, vec3 v, vec3 base_color, float roughness, float metalli
     float m = clamp(metallic, 0.0, 1.0);
     float n_v = max(dot(n, v), 1e-4);
     vec3 f0 = specular_f0(base_color, m);
-    vec3 E = specular_albedo(f0, n_v, roughness);
+    vec2 ab = specular_albedo_terms(n_v, roughness);
+    vec3 ms = multiple_scattering(f0, ab);
+    vec3 E = compensated_albedo(f0, ab, ms);
     float ws = luminance(E);
     float wd = luminance(base_color * (vec3(1.0) - E)) * (1.0 - m);
     float p_spec = reflections ? ((ws + wd > 0.0) ? ws / (ws + wd) : 1.0) : 0.0;
@@ -556,7 +579,7 @@ bool brdf_sample(vec3 n, vec3 v, vec3 base_color, float roughness, float metalli
         float n_l = dot(n, l);
         if (n_l <= 0.0) return false;
         // With visible-normal sampling, f * cos / pdf reduces to F * G1(l).
-        weight = fresnel_schlick(v_h, f0) * (smith_G1(n_l, alpha) / p_spec);
+        weight = fresnel_schlick(v_h, f0) * ms * (smith_G1(n_l, alpha) / p_spec);
     } else {
         specular = false;
         float p_diffuse = 1.0 - p_spec;

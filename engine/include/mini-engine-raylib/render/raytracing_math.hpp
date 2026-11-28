@@ -164,7 +164,14 @@ namespace me::raytracing {
 	// rough surfaces from turning black when seen edge-on: the specular lobe of
 	// a rough surface can't reflect what that F would take from the diffuse one.
 	constexpr int SPECULAR_LUT_SIZE = 32;
+	// The specular lobe's albedo with the multiple-scattering compensation below.
 	Vector3 specular_albedo(const Vector3& f0, float n_v, float roughness);
+	// Multiple-scattering compensation (Turquin 2019): single-scattering GGX
+	// loses the light that bounces between microfacets more than once (up to
+	// 70% for a white metal at roughness 1), so the lobe is scaled by
+	// 1 + F0 (1 - E1) / E1, E1 being the albedo of a white lobe: a white lobe
+	// then reflects all the light, and rough metals keep their brightness.
+	Vector3 multiple_scattering_factor(const Vector3& f0, float n_v, float roughness);
 	// The table itself, (A, B) pairs row by row: one row per roughness from 0
 	// to 1, one pair per dot(n, v) at the centre of each of SPECULAR_LUT_SIZE
 	// cells. The GPU backend samples it from a texture made of these numbers.
@@ -182,6 +189,7 @@ namespace me::raytracing {
 		float   n_v;      // dot(n, v), kept off zero
 		Vector3 f0;       // specular reflectance at normal incidence
 		Vector3 spec_albedo; // what the specular lobe reflects in all (specular_albedo)
+		Vector3 ms;       // its multiple-scattering compensation (multiple_scattering_factor)
 		Vector3 diffuse;  // Lambert albedo: base colour * (1 - spec_albedo) * (1 - metallic)
 		float   alpha;    // GGX width
 		bool    sharp;    // roughness below SHARP_ROUGHNESS

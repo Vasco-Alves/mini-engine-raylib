@@ -293,7 +293,9 @@ namespace me::raytracing {
 
 	const float* specular_albedo_table() { return kSpecularAlbedoLut; }
 
-	Vector3 specular_albedo(const Vector3& f0, float n_v, float roughness) {
+	// The table's terms at dot(n, v) and roughness, interpolated bilinearly:
+	// the single-scattering albedo is F0 * A + B, and A + B that of a white lobe.
+	static void specular_albedo_terms(float n_v, float roughness, float& A, float& B) {
 		const int n = SPECULAR_LUT_SIZE;
 		const float x = std::clamp(n_v * n - 0.5f, 0.0f, float(n - 1));
 		const float y = std::clamp(roughness, 0.0f, 1.0f) * float(n - 1);
@@ -307,8 +309,33 @@ namespace me::raytracing {
 			const float bottom = row1[0] + (row1[2] - row1[0]) * fx;
 			ab[c] = top + (bottom - top) * fy;
 		}
-		return { std::clamp(f0.x * ab[0] + ab[1], 0.0f, 1.0f), std::clamp(f0.y * ab[0] + ab[1], 0.0f, 1.0f),
-			std::clamp(f0.z * ab[0] + ab[1], 0.0f, 1.0f) };
+		A = ab[0];
+		B = ab[1];
+	}
+
+	// 1 + F0 (1 - E1) / E1 from the table's terms (E1 = A + B).
+	static Vector3 multiple_scattering(const Vector3& f0, float A, float B) {
+		const float white = std::max(A + B, 1e-4f);
+		const float k = (1.0f - white) / white;
+		return { 1.0f + f0.x * k, 1.0f + f0.y * k, 1.0f + f0.z * k };
+	}
+
+	// The compensated albedo: (F0 * A + B) times the compensation.
+	static Vector3 compensated_albedo(const Vector3& f0, float A, float B, const Vector3& ms) {
+		return { std::clamp((f0.x * A + B) * ms.x, 0.0f, 1.0f), std::clamp((f0.y * A + B) * ms.y, 0.0f, 1.0f),
+			std::clamp((f0.z * A + B) * ms.z, 0.0f, 1.0f) };
+	}
+
+	Vector3 multiple_scattering_factor(const Vector3& f0, float n_v, float roughness) {
+		float A, B;
+		specular_albedo_terms(n_v, roughness, A, B);
+		return multiple_scattering(f0, A, B);
+	}
+
+	Vector3 specular_albedo(const Vector3& f0, float n_v, float roughness) {
+		float A, B;
+		specular_albedo_terms(n_v, roughness, A, B);
+		return compensated_albedo(f0, A, B, multiple_scattering(f0, A, B));
 	}
 
 	void orthonormal_basis(const Vector3& n, Vector3& t, Vector3& b) {
@@ -345,7 +372,10 @@ namespace me::raytracing {
 		s.v = v;
 		s.n_v = std::max(Vector3DotProduct(n, v), 1e-4f);
 		s.f0 = { 0.04f + (base_color.x - 0.04f) * m, 0.04f + (base_color.y - 0.04f) * m, 0.04f + (base_color.z - 0.04f) * m };
-		const Vector3 E = specular_albedo(s.f0, s.n_v, roughness);
+		float A, B;
+		specular_albedo_terms(s.n_v, roughness, A, B);
+		s.ms = multiple_scattering(s.f0, A, B);
+		const Vector3 E = compensated_albedo(s.f0, A, B, s.ms);
 		s.spec_albedo = E;
 		s.diffuse = { base_color.x * (1.0f - E.x) * (1.0f - m), base_color.y * (1.0f - E.y) * (1.0f - m), base_color.z * (1.0f - E.z) * (1.0f - m) };
 		s.alpha = ggx_alpha(roughness);
@@ -366,7 +396,7 @@ namespace me::raytracing {
 			const float v_h = std::max(Vector3DotProduct(s.v, h), 0.0f);
 			const float spec = ggx_D(n_h, spec_alpha) * smith_G1(s.n_v, spec_alpha) * smith_G1(n_l, spec_alpha) / (4.0f * s.n_v * n_l);
 			const Vector3 F = fresnel_schlick(v_h, s.f0);
-			f = { f.x + F.x * spec, f.y + F.y * spec, f.z + F.z * spec };
+			f = { f.x + F.x * s.ms.x * spec, f.y + F.y * s.ms.y * spec, f.z + F.z * s.ms.z * spec };
 		}
 		return f;
 	}
@@ -396,8 +426,11 @@ namespace me::raytracing {
 			l = Vector3Normalize(Vector3Subtract(Vector3Scale(h, 2.0f * v_h), s.v)); // v mirrored about h
 			const float n_l = Vector3DotProduct(s.n, l);
 			if (n_l <= 0.0f) return false;
-			// With visible-normal sampling, f * cos / pdf reduces to F * G1(l).
-			weight = Vector3Scale(fresnel_schlick(v_h, s.f0), smith_G1(n_l, s.alpha) / p_spec);
+			// With visible-normal sampling, f * cos / pdf reduces to F * G1(l)
+			// (times the multiple-scattering compensation).
+			const Vector3 F = fresnel_schlick(v_h, s.f0);
+			const float g = smith_G1(n_l, s.alpha) / p_spec;
+			weight = { F.x * s.ms.x * g, F.y * s.ms.y * g, F.z * s.ms.z * g };
 		} else {
 			specular = false;
 			const float p_diffuse = 1.0f - p_spec;
