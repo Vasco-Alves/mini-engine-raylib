@@ -183,6 +183,10 @@ namespace me::systems {
 		// (zero if an opaque surface blocks it; tinted by any glass it crosses).
 		Vector3 shadow_transmittance(const Vector3& origin, const Vector3& dir, float max_t);
 
+		// Light reaching a surface point straight from the point, directional and
+		// emissive lights, shadows included, before the diffuse weight.
+		Vector3 direct_light(const me::raytracing::HitPayload& p, const Vector3& shadow_origin, uint32_t& seed);
+
 		// Evaluates the art-directable sky gradient (horizon -> zenith -> intensity).
 		// Used both as the background for escaping rays and as the ambient source.
 		// dir must be unit length.

@@ -72,8 +72,8 @@ namespace me::raytracing {
 			float tz1 = (min.z - origin.z) * inv_dir.z;
 			float tz2 = (max.z - origin.z) * inv_dir.z;
 
-			float t_min = std::max({ std::min(tx1, tx2), std::min(ty1, ty2), std::min(tz1, tz2) });
-			float t_max = std::min({ std::max(tx1, tx2), std::max(ty1, ty2), std::max(tz1, tz2) });
+			float t_min = std::max(std::max(std::min(tx1, tx2), std::min(ty1, ty2)), std::min(tz1, tz2));
+			float t_max = std::min(std::min(std::max(tx1, tx2), std::max(ty1, ty2)), std::max(tz1, tz2));
 
 			if (t_max < 0.0f || t_min > t_max || t_min > max_dist) return FLT_MAX;
 			return t_min;
@@ -90,6 +90,10 @@ namespace me::raytracing {
 	bool  intersect_sphere(const Vector3& ray_origin, const Vector3& ray_dir, const Vector3& center, float radius, float& out_t);
 	bool  intersect_plane(const Vector3& ray_origin, const Vector3& ray_dir, const Vector3& center, const Vector3& normal, float& out_t);
 	bool  intersect_obb(const Vector3& ray_origin, const Vector3& ray_dir, const Matrix& model_matrix, float& out_t, Vector3& out_normal);
+	// Same, with the inverse of model_matrix already at hand (the CPU tracer
+	// computes it once per BVH build instead of once per ray test).
+	bool  intersect_obb(const Vector3& ray_origin, const Vector3& ray_dir, const Matrix& model_matrix, const Matrix& inv_model,
+		float& out_t, Vector3& out_normal);
 	float intersect_aabb(const Vector3& ray_origin, const Vector3& ray_dir, const AABB& box); // legacy, kept for compat
 	bool intersect_triangle(const Vector3& ray_origin, const Vector3& ray_dir, const Vector3& v0, const Vector3& v1, const Vector3& v2, float& out_t, float& out_u, float& out_v);
 	Vector3 refract(const Vector3& uv, const Vector3& n, float etai_over_etat);

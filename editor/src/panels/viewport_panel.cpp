@@ -128,7 +128,7 @@ namespace editor {
 			1.0f / (std::abs(d.x) > 1e-8f ? d.x : 1e-8f),
 			1.0f / (std::abs(d.y) > 1e-8f ? d.y : 1e-8f),
 			1.0f / (std::abs(d.z) > 1e-8f ? d.z : 1e-8f) };
-		const auto hit = bvh.traverse(ray.position, d, inv_dir, FLT_MAX, reg);
+		const auto hit = bvh.traverse(ray.position, d, inv_dir, FLT_MAX);
 
 		if (ext == ".glb" || ext == ".obj") {
 			// On the surface under the mouse; over empty space, on the ground plane

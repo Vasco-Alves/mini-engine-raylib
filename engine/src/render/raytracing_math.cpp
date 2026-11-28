@@ -48,7 +48,11 @@ namespace me::raytracing {
 	}
 
 	bool intersect_obb(const Vector3& ray_origin, const Vector3& ray_dir, const Matrix& model_matrix, float& out_t, Vector3& out_normal) {
-		Matrix inv_model = MatrixInvert(model_matrix);
+		return intersect_obb(ray_origin, ray_dir, model_matrix, MatrixInvert(model_matrix), out_t, out_normal);
+	}
+
+	bool intersect_obb(const Vector3& ray_origin, const Vector3& ray_dir, const Matrix& model_matrix, const Matrix& inv_model,
+		float& out_t, Vector3& out_normal) {
 		Vector3 local_origin = Vector3Transform(ray_origin, inv_model);
 		Vector3 local_target = Vector3Transform(Vector3Add(ray_origin, ray_dir), inv_model);
 

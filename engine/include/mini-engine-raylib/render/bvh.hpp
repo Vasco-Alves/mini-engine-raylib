@@ -90,7 +90,10 @@ namespace me::raytracing {
 			subdivide(0, 0, static_cast<uint32_t>(m_triangle_indices.size()));
 		}
 
-		bool intersect(const Vector3& local_origin, const Vector3& local_dir, float& out_t, Vector3& out_normal) const {
+		// The nearest triangle hit closer than max_t (model-space units); a caller
+		// that already has a hit elsewhere passes its distance to prune the walk.
+		bool intersect(const Vector3& local_origin, const Vector3& local_dir, float& out_t, Vector3& out_normal,
+			float max_t = FLT_MAX) const {
 			if (m_nodes.empty()) return false;
 
 			Vector3 inv_dir = {
@@ -99,7 +102,7 @@ namespace me::raytracing {
 				1.0f / (std::abs(local_dir.z) > 1e-8f ? local_dir.z : 1e-8f)
 			};
 
-			float closest_t = FLT_MAX;
+			float closest_t = max_t;
 			bool hit = false;
 
 			uint32_t stack[64];
@@ -321,6 +324,38 @@ namespace me::raytracing {
 			return {};
 		}
 
+		// A primitive's material as the tracer shades it, in linear space.
+		struct Surface {
+			Vector3 base_color{ 1.0f, 1.0f, 1.0f };
+			float   roughness = 1.0f;
+			float   metallic = 0.0f;
+			Vector3 emission{ 0.0f, 0.0f, 0.0f };
+			float   transmission = 0.0f;
+			float   ior = 1.0f;
+			float   tint_strength = 1.0f;
+		};
+
+		// The entity's MaterialComponent, or else a plain diffuse surface in the
+		// shape colour / model tint. sRGB to linear with the usual pow 2.2.
+		inline Surface surface_of(me::Registry& registry, me::entity::entity_id e, const me::Color& fallback) {
+			const auto to_linear = [](const me::Color& c) {
+				return Vector3{ std::pow(c.r / 255.0f, 2.2f), std::pow(c.g / 255.0f, 2.2f), std::pow(c.b / 255.0f, 2.2f) };
+			};
+			Surface s;
+			if (const auto* mat = registry.try_get_component<me::components::MaterialComponent>(e)) {
+				s.base_color = to_linear(mat->albedo);
+				s.roughness = mat->roughness;
+				s.metallic = mat->metallic;
+				s.emission = Vector3Scale(s.base_color, mat->emission_power);
+				s.transmission = mat->transmission;
+				s.ior = mat->ior;
+				s.tint_strength = mat->tint_strength;
+			} else {
+				s.base_color = to_linear(fallback);
+			}
+			return s;
+		}
+
 	} // namespace detail
 
 	// ============================================================
@@ -358,12 +393,54 @@ namespace me::raytracing {
 			for (auto [e, t] : registry.view<me::components::TransformComponent>()) {
 				auto* shape = registry.try_get_component<me::components::Shape3DComponent>(e);
 				auto* model = registry.try_get_component<me::components::Model3DComponent>(e);
+				if (!shape && !model) continue;
 
+				// Everything a ray test needs, read from the entity once here:
+				// traversal then never touches the registry (each lookup hashed a
+				// type and probed a map) nor inverts a matrix per test.
+				Prim prim;
+				prim.entity = e;
+				prim.world = t.model_matrix;
+				prim.inv_world = MatrixInvert(t.model_matrix);
 				if (shape) {
-					m_prims.push_back({ e, detail::compute_aabb(t, *shape) });
-				} else if (model) {
-					m_prims.push_back({ e, detail::aabb_from_model(t, *model) });
+					prim.aabb = detail::compute_aabb(t, *shape);
+					const Matrix& m = t.model_matrix;
+					switch (shape->type) {
+					case me::components::Shape3DComponent::Sphere: {
+						// The unit sphere through the WORLD matrix, as on the GPU, so a
+						// child sphere follows its parent. Uniform scale (the usual case)
+						// is a plain world-space sphere; uneven scale makes an ellipsoid,
+						// intersected in local space.
+						const Vector3 c0 = { m.m0, m.m1, m.m2 }, c1 = { m.m4, m.m5, m.m6 }, c2 = { m.m8, m.m9, m.m10 };
+						const float s0 = Vector3DotProduct(c0, c0);
+						const float tol = 1e-5f * s0;
+						const bool uniform = std::abs(s0 - Vector3DotProduct(c1, c1)) <= tol &&
+							std::abs(s0 - Vector3DotProduct(c2, c2)) <= tol &&
+							std::abs(Vector3DotProduct(c0, c1)) + std::abs(Vector3DotProduct(c0, c2)) +
+							std::abs(Vector3DotProduct(c1, c2)) <= tol;
+						prim.kind = uniform ? Prim::Kind::Sphere : Prim::Kind::Ellipsoid;
+						prim.centre = { m.m12, m.m13, m.m14 };
+						prim.radius = std::sqrt(s0);
+						break;
+					}
+					case me::components::Shape3DComponent::Plane:
+						// The world plane through the entity's world origin, spanned by
+						// its local x and z axes (a child plane follows its parent).
+						prim.kind = Prim::Kind::Plane;
+						prim.centre = { m.m12, m.m13, m.m14 };
+						prim.plane_normal = Vector3Normalize(Vector3CrossProduct({ m.m8, m.m9, m.m10 }, { m.m0, m.m1, m.m2 }));
+						break;
+					case me::components::Shape3DComponent::Cube:
+						prim.kind = Prim::Kind::Cube;
+						break;
+					}
+				} else {
+					prim.aabb = detail::aabb_from_model(t, *model);
+					prim.blas = me::assets::internal_get_model_bvh(model->model);
+					prim.kind = prim.blas ? Prim::Kind::Model : Prim::Kind::None; // not loaded: never hit
 				}
+				prim.surface = detail::surface_of(registry, e, shape ? shape->color : model->tint);
+				m_prims.push_back(prim);
 			}
 
 			if (m_prims.empty()) return;
@@ -381,19 +458,19 @@ namespace me::raytracing {
 
 		// ----------------------------------------------------------
 		// Traverse
-		// Returns the closest HitPayload within max_dist, or nullopt.
+		// Returns the closest HitPayload within max_dist, or nullopt. Uses only
+		// what build() captured: rebuild after the scene changes.
 		// ----------------------------------------------------------
 		std::optional<HitPayload> traverse(
 			const Vector3& origin,
 			const Vector3& dir,
 			const Vector3& inv_dir,
-			float           max_dist,
-			me::Registry& registry) const {
+			float           max_dist) const {
 			if (m_nodes.empty()) return std::nullopt;
 
-			HitPayload best{};
-			best.hit_distance = max_dist;
-			bool found = false;
+			float    best_t = max_dist;
+			Vector3  best_n{};
+			uint32_t best_prim = UINT32_MAX;
 
 			// Explicit stack — avoids recursion overhead, keeps hot data in registers
 			uint32_t stack[64];
@@ -403,23 +480,24 @@ namespace me::raytracing {
 			while (top > 0) {
 				const BVHNode& node = m_nodes[stack[--top]];
 
-				if (node.bounds.intersect(origin, inv_dir, best.hit_distance) == FLT_MAX)
+				if (node.bounds.intersect(origin, inv_dir, best_t) == FLT_MAX)
 					continue; // whole subtree is behind us or farther than best hit
 
 				if (node.is_leaf()) {
 					for (uint32_t i = node.first_triangle_index;
 						i < node.first_triangle_index + node.triangle_count; ++i) {
-						if (auto h = test_primitive(m_prim_indices[i], origin, dir,
-							best.hit_distance, registry)) {
-							best = *h;
-							found = true;
+						float t; Vector3 n;
+						if (test_primitive(m_prim_indices[i], origin, dir, best_t, t, n)) {
+							best_t = t;
+							best_n = n;
+							best_prim = m_prim_indices[i];
 						}
 					}
 				} else {
 					// Visit the nearer child first so we find a close hit quickly
 					// and prune more of the tree on subsequent nodes.
-					float tL = m_nodes[node.left_child].bounds.intersect(origin, inv_dir, best.hit_distance);
-					float tR = m_nodes[node.right_child()].bounds.intersect(origin, inv_dir, best.hit_distance);
+					float tL = m_nodes[node.left_child].bounds.intersect(origin, inv_dir, best_t);
+					float tR = m_nodes[node.right_child()].bounds.intersect(origin, inv_dir, best_t);
 
 					if (tL != FLT_MAX && tR != FLT_MAX) {
 						// Both children are candidates — push far one first
@@ -435,18 +513,85 @@ namespace me::raytracing {
 				}
 			}
 
-			return found ? std::optional<HitPayload>(best) : std::nullopt;
+			if (best_prim == UINT32_MAX) return std::nullopt;
+
+			// The surface is read once, for the hit that won, not for every
+			// closer candidate found on the way.
+			const Prim& prim = m_prims[best_prim];
+			HitPayload p{};
+			p.entity = prim.entity;
+			p.hit_distance = best_t;
+			p.hit_point = Vector3Add(origin, Vector3Scale(dir, best_t));
+			p.front_face = Vector3DotProduct(dir, best_n) < 0.0f;
+			p.normal = p.front_face ? best_n : Vector3Scale(best_n, -1.0f);
+			p.base_color = prim.surface.base_color;
+			p.roughness = prim.surface.roughness;
+			p.metallic = prim.surface.metallic;
+			p.emission = prim.surface.emission;
+			p.transmission = prim.surface.transmission;
+			p.ior = prim.surface.ior;
+			p.tint_strength = prim.surface.tint_strength;
+			return p;
+		}
+
+		// ----------------------------------------------------------
+		// Occlusion (shadow rays)
+		// True when an opaque surface lies closer than max_dist. It stops at the
+		// first one found, in whatever order, so it does less work than finding
+		// the nearest hit. Glass doesn't block: `glass` says whether any was in
+		// the way, the only case where the caller needs the nearest-first walk.
+		// ----------------------------------------------------------
+		bool occluded(const Vector3& origin, const Vector3& dir, const Vector3& inv_dir, float max_dist, bool& glass) const {
+			glass = false;
+			if (m_nodes.empty()) return false;
+
+			uint32_t stack[64];
+			int      top = 0;
+			stack[top++] = 0;
+
+			while (top > 0) {
+				const BVHNode& node = m_nodes[stack[--top]];
+				if (node.bounds.intersect(origin, inv_dir, max_dist) == FLT_MAX) continue;
+
+				if (node.is_leaf()) {
+					for (uint32_t i = node.first_triangle_index;
+						i < node.first_triangle_index + node.triangle_count; ++i) {
+						const uint32_t prim = m_prim_indices[i];
+						float t; Vector3 n;
+						if (!test_primitive(prim, origin, dir, max_dist, t, n)) continue;
+						if (m_prims[prim].surface.transmission <= 0.0f) return true;
+						glass = true;
+					}
+				} else {
+					// No nearest-first order to keep: each child box is tested once,
+					// when it is popped.
+					stack[top++] = node.right_child();
+					stack[top++] = node.left_child;
+				}
+			}
+			return false;
 		}
 
 		bool empty() const { return m_nodes.empty(); }
 
 	public:
 		// ----------------------------------------------------------
-	// Internal primitive record
-	// ----------------------------------------------------------
+		// Internal primitive record: the entity, its bounds, and what a ray
+		// test needs (captured by build()).
+		// ----------------------------------------------------------
 		struct Prim {
-			me::entity::entity_id entity;
+			enum class Kind : uint8_t { None, Sphere, Ellipsoid, Plane, Cube, Model };
+
+			me::entity::entity_id entity = 0;
 			AABB                  aabb;
+			Kind                  kind = Kind::None;
+			Matrix                world{};        // the entity's world matrix
+			Matrix                inv_world{};    // and its inverse
+			Vector3               centre{};       // sphere centre / point on the plane
+			float                 radius = 0.0f;  // uniform sphere
+			Vector3               plane_normal{}; // plane
+			const TriangleBVH*    blas = nullptr; // model
+			detail::Surface       surface;        // material, in linear space
 		};
 
 		std::vector<BVHNode>  m_nodes;
@@ -549,177 +694,90 @@ namespace me::raytracing {
 		}
 
 		// ----------------------------------------------------------
-		// Primitive intersection
+		// Primitive intersection: the distance and normal of a hit closer than
+		// max_dist. The normal points out of the surface (a plane's faces the
+		// ray); traverse() flips it for back faces.
 		// ----------------------------------------------------------
-		std::optional<HitPayload> test_primitive(
+		bool test_primitive(
 			uint32_t       prim_idx,
 			const Vector3& origin,
 			const Vector3& dir,
 			float          max_dist,
-			me::Registry& registry) const {
+			float&         out_t,
+			Vector3&       out_normal) const {
 			const Prim& prim = m_prims[prim_idx];
-			auto* t = registry.try_get_component<me::components::TransformComponent>(prim.entity);
-			if (!t) return std::nullopt;
+			float t_hit = FLT_MAX;
 
-			auto* shape = registry.try_get_component<me::components::Shape3DComponent>(prim.entity);
-			auto* model = registry.try_get_component<me::components::Model3DComponent>(prim.entity);
-
-			// If the entity has neither a shape nor a model, it's invisible
-			if (!shape && !model) return std::nullopt;
-
-			float   t_hit = FLT_MAX;
-			Vector3 normal = {};
-			me::Color base_col = me::Color::white;
-
-			if (shape) {
-				// --- IT'S A PRIMITIVE SHAPE ---
-				switch (shape->type) {
-				case me::components::Shape3DComponent::Sphere: {
-					// The unit sphere through the WORLD matrix, as on the GPU, so a
-					// child sphere follows its parent. Uniform scale (the usual case)
-					// is a plain world-space sphere; uneven scale makes an ellipsoid,
-					// intersected in local space.
-					const Matrix& m = t->model_matrix;
-					const Vector3 c0 = { m.m0, m.m1, m.m2 }, c1 = { m.m4, m.m5, m.m6 }, c2 = { m.m8, m.m9, m.m10 };
-					const float s0 = Vector3DotProduct(c0, c0);
-					const float tol = 1e-5f * s0;
-					const bool uniform = std::abs(s0 - Vector3DotProduct(c1, c1)) <= tol &&
-						std::abs(s0 - Vector3DotProduct(c2, c2)) <= tol &&
-						std::abs(Vector3DotProduct(c0, c1)) + std::abs(Vector3DotProduct(c0, c2)) +
-						std::abs(Vector3DotProduct(c1, c2)) <= tol;
-					const Vector3 centre = { m.m12, m.m13, m.m14 };
-					if (uniform) {
-						if (!intersect_sphere(origin, dir, centre, std::sqrt(s0), t_hit)) return std::nullopt;
-						if (t_hit >= max_dist) return std::nullopt;
-						Vector3 hp = Vector3Add(origin, Vector3Scale(dir, t_hit));
-						normal = Vector3Normalize(Vector3Subtract(hp, centre));
-					} else {
-						const Matrix inv = MatrixInvert(m);
-						const Vector3 lo = Vector3Transform(origin, inv);
-						Vector3 ld = Vector3Subtract(Vector3Transform(Vector3Add(origin, dir), inv), lo);
-						const float scale = Vector3Length(ld); // a world distance d spans d*scale locally
-						if (scale <= 0.0f) return std::nullopt;
-						ld = Vector3Scale(ld, 1.0f / scale);
-						const float b = 2.0f * Vector3DotProduct(lo, ld);
-						const float c = Vector3DotProduct(lo, lo) - 1.0f;
-						const float disc = b * b - 4.0f * c;
-						if (disc < 0.0f) return std::nullopt;
-						const float sq = std::sqrt(disc);
-						float tl = (-b - sq) * 0.5f;
-						if (tl < 0.001f) tl = (-b + sq) * 0.5f;
-						if (tl < 0.001f) return std::nullopt;
-						t_hit = tl / scale;
-						if (t_hit >= max_dist) return std::nullopt;
-						// Normal: the local hit point through the inverse transpose.
-						const Vector3 lh = Vector3Add(lo, Vector3Scale(ld, tl));
-						normal = Vector3Normalize({
-							inv.m0 * lh.x + inv.m1 * lh.y + inv.m2 * lh.z,
-							inv.m4 * lh.x + inv.m5 * lh.y + inv.m6 * lh.z,
-							inv.m8 * lh.x + inv.m9 * lh.y + inv.m10 * lh.z });
-					}
-					break;
-				}
-				case me::components::Shape3DComponent::Plane: {
-					// The world plane through the entity's world origin, spanned by its
-					// local x and z axes (a child plane follows its parent).
-					const Matrix& m = t->model_matrix;
-					const Vector3 pc = { m.m12, m.m13, m.m14 };
-					Vector3 pn = Vector3Normalize(Vector3CrossProduct({ m.m8, m.m9, m.m10 }, { m.m0, m.m1, m.m2 }));
-					if (intersect_plane(origin, dir, pc, pn, t_hit)) {
-						if (t_hit >= max_dist) return std::nullopt;
-						normal = Vector3DotProduct(pn, dir) < 0.0f ? pn : Vector3Scale(pn, -1.0f);
-					} else return std::nullopt;
-					break;
-				}
-				case me::components::Shape3DComponent::Cube: {
-					if (intersect_obb(origin, dir, t->model_matrix, t_hit, normal)) {
-						if (t_hit >= max_dist) return std::nullopt;
-					} else return std::nullopt;
-					break;
-				}
-				}
-				base_col = shape->color;
-			} else if (model) {
-				// --- IT'S A 3D MODEL (TWO-LEVEL BVH) ---
-				const auto* blas = me::assets::internal_get_model_bvh(model->model);
-				if (blas) {
-					// 1. Transform ray to Model's Local Space
-					Matrix inv_model = MatrixInvert(t->model_matrix);
-					Vector3 local_origin = Vector3Transform(origin, inv_model);
-					Vector3 local_target = Vector3Transform(Vector3Add(origin, dir), inv_model);
-					Vector3 local_dir = Vector3Normalize(Vector3Subtract(local_target, local_origin));
-
-					// 2. Intersect the Triangles
-					float t_local;
-					if (blas->intersect(local_origin, local_dir, t_local, normal)) {
-
-						// 3. Convert Local Hit Point back to World Space to get exact physical distance
-						Vector3 local_hit = Vector3Add(local_origin, Vector3Scale(local_dir, t_local));
-						Vector3 world_hit = Vector3Transform(local_hit, t->model_matrix);
-						t_hit = Vector3Distance(origin, world_hit);
-
-						if (t_hit >= max_dist) return std::nullopt;
-
-						// 4. Transform Normal to World Space (Ignoring translation)
-						Matrix nm = MatrixTranspose(inv_model);
-						Vector3 world_n;
-						world_n.x = normal.x * nm.m0 + normal.y * nm.m4 + normal.z * nm.m8;
-						world_n.y = normal.x * nm.m1 + normal.y * nm.m5 + normal.z * nm.m9;
-						world_n.z = normal.x * nm.m2 + normal.y * nm.m6 + normal.z * nm.m10;
-						normal = Vector3Normalize(world_n);
-
-						base_col = model->tint;
-					} else {
-						return std::nullopt; // Ray missed all triangles in the model
-					}
-				} else {
-					return std::nullopt; // Model asset not loaded or BVH missing
-				}
+			switch (prim.kind) {
+			case Prim::Kind::Sphere: {
+				if (!intersect_sphere(origin, dir, prim.centre, prim.radius, t_hit) || t_hit >= max_dist) return false;
+				const Vector3 hp = Vector3Add(origin, Vector3Scale(dir, t_hit));
+				out_normal = Vector3Normalize(Vector3Subtract(hp, prim.centre));
+				break;
+			}
+			case Prim::Kind::Ellipsoid: {
+				// The unit sphere in local space.
+				const Matrix& inv = prim.inv_world;
+				const Vector3 lo = Vector3Transform(origin, inv);
+				Vector3 ld = Vector3Subtract(Vector3Transform(Vector3Add(origin, dir), inv), lo);
+				const float scale = Vector3Length(ld); // a world distance d spans d*scale locally
+				if (scale <= 0.0f) return false;
+				ld = Vector3Scale(ld, 1.0f / scale);
+				const float b = 2.0f * Vector3DotProduct(lo, ld);
+				const float c = Vector3DotProduct(lo, lo) - 1.0f;
+				const float disc = b * b - 4.0f * c;
+				if (disc < 0.0f) return false;
+				const float sq = std::sqrt(disc);
+				float tl = (-b - sq) * 0.5f;
+				if (tl < 0.001f) tl = (-b + sq) * 0.5f;
+				if (tl < 0.001f) return false;
+				t_hit = tl / scale;
+				if (t_hit >= max_dist) return false;
+				// Normal: the local hit point through the inverse transpose.
+				const Vector3 lh = Vector3Add(lo, Vector3Scale(ld, tl));
+				out_normal = Vector3Normalize({
+					inv.m0 * lh.x + inv.m1 * lh.y + inv.m2 * lh.z,
+					inv.m4 * lh.x + inv.m5 * lh.y + inv.m6 * lh.z,
+					inv.m8 * lh.x + inv.m9 * lh.y + inv.m10 * lh.z });
+				break;
+			}
+			case Prim::Kind::Plane: {
+				const Vector3& pn = prim.plane_normal;
+				if (!intersect_plane(origin, dir, prim.centre, pn, t_hit) || t_hit >= max_dist) return false;
+				out_normal = Vector3DotProduct(pn, dir) < 0.0f ? pn : Vector3Scale(pn, -1.0f);
+				break;
+			}
+			case Prim::Kind::Cube:
+				if (!intersect_obb(origin, dir, prim.world, prim.inv_world, t_hit, out_normal) || t_hit >= max_dist) return false;
+				break;
+			case Prim::Kind::Model: {
+				// Two-level BVH: the ray into the model's space, then its triangles.
+				const Matrix& inv = prim.inv_world;
+				const Vector3 lo = Vector3Transform(origin, inv);
+				const Vector3 ld_raw = Vector3Subtract(Vector3Transform(Vector3Add(origin, dir), inv), lo);
+				const float scale = Vector3Length(ld_raw); // a world distance d spans d*scale locally
+				const Vector3 ld = Vector3Normalize(ld_raw);
+				float t_local;
+				Vector3 n;
+				// The best hit so far, in model units, prunes the triangle walk.
+				if (!prim.blas->intersect(lo, ld, t_local, n, max_dist * scale)) return false;
+				// The exact world distance, from the hit point brought back to world space.
+				const Vector3 world_hit = Vector3Transform(Vector3Add(lo, Vector3Scale(ld, t_local)), prim.world);
+				t_hit = Vector3Distance(origin, world_hit);
+				if (t_hit >= max_dist) return false;
+				// Normal through the inverse transpose (translation ignored).
+				out_normal = Vector3Normalize({
+					n.x * inv.m0 + n.y * inv.m1 + n.z * inv.m2,
+					n.x * inv.m4 + n.y * inv.m5 + n.z * inv.m6,
+					n.x * inv.m8 + n.y * inv.m9 + n.z * inv.m10 });
+				break;
+			}
+			case Prim::Kind::None:
+				return false;
 			}
 
-			// --- Setup Payload ---
-			HitPayload p{};
-			p.entity = prim.entity;
-			p.hit_distance = t_hit;
-			p.hit_point = Vector3Add(origin, Vector3Scale(dir, t_hit));
-
-			p.front_face = Vector3DotProduct(dir, normal) < 0.0f;
-			p.normal = p.front_face ? normal : Vector3Scale(normal, -1.0f);
-
-			auto* mat = registry.try_get_component<me::components::MaterialComponent>(prim.entity);
-			if (mat) {
-				// Convert sRGB to Linear Space (approximate with pow 2.2)
-				p.base_color = {
-					std::pow(mat->albedo.r / 255.0f, 2.2f),
-					std::pow(mat->albedo.g / 255.0f, 2.2f),
-					std::pow(mat->albedo.b / 255.0f, 2.2f)
-				};
-				p.roughness = mat->roughness;
-				p.metallic = mat->metallic;
-				p.emission = {
-					p.base_color.x * mat->emission_power,
-					p.base_color.y * mat->emission_power,
-					p.base_color.z * mat->emission_power
-				};
-				p.transmission = mat->transmission;
-				p.ior = mat->ior;
-				p.tint_strength = mat->tint_strength;
-			} else {
-				// Convert sRGB to Linear Space
-				p.base_color = {
-					std::pow(base_col.r / 255.0f, 2.2f),
-					std::pow(base_col.g / 255.0f, 2.2f),
-					std::pow(base_col.b / 255.0f, 2.2f)
-				};
-				p.roughness = 1.0f;
-				p.metallic = 0.0f;
-				p.emission = { 0.0f, 0.0f, 0.0f };
-				p.transmission = 0.0f;
-				p.ior = 1.0f;
-				p.tint_strength = 1.0f;
-			}
-
-			return p;
+			out_t = t_hit;
+			return true;
 		}
 	};
 

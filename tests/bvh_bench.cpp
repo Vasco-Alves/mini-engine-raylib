@@ -297,7 +297,7 @@ namespace {
 
 		RaySet rays = make_rays({ 0.0f, 0.0f, 0.0f }, 0.5f * side, 1.5f * side, 128);
 		auto trace = [&](const BVH& tree, size_t i) {
-			return tree.traverse(rays.origins[i], rays.dirs[i], rays.invs[i], FLT_MAX, reg);
+			return tree.traverse(rays.origins[i], rays.dirs[i], rays.invs[i], FLT_MAX);
 		};
 
 		std::vector<size_t> all(rays.size());

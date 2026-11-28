@@ -282,7 +282,7 @@ namespace me::systems {
 		preview_samples = saved_target;
 	}
 
-	bool RaytracerSystem::focus_on_ray(me::Registry& registry, const Vector3& origin, const Vector3& dir) {
+	bool RaytracerSystem::focus_on_ray(me::Registry& /*registry*/, const Vector3& origin, const Vector3& dir) {
 		if (m_BVH.empty()) return false;
 
 		Vector3 inv = {
@@ -290,7 +290,7 @@ namespace me::systems {
 			1.0f / (std::abs(dir.y) > 1e-8f ? dir.y : 1e-8f),
 			1.0f / (std::abs(dir.z) > 1e-8f ? dir.z : 1e-8f)
 		};
-		auto hit = m_BVH.traverse(origin, dir, inv, FLT_MAX, registry);
+		auto hit = m_BVH.traverse(origin, dir, inv, FLT_MAX);
 		if (!hit) return false;
 
 		focus_distance = hit->hit_distance;
@@ -509,6 +509,19 @@ namespace me::systems {
 	}
 
 	Vector3 RaytracerSystem::shadow_transmittance(const Vector3& origin, const Vector3& dir, float max_t) {
+		const Vector3 inv = {
+			1.0f / (std::abs(dir.x) > 1e-8f ? dir.x : 1e-8f),
+			1.0f / (std::abs(dir.y) > 1e-8f ? dir.y : 1e-8f),
+			1.0f / (std::abs(dir.z) > 1e-8f ? dir.z : 1e-8f)
+		};
+
+		// Any opaque surface on the way blocks the light, nearest or not, and an
+		// any-hit query finds one without sorting the hits. Only a ray that
+		// crosses glass, and nothing opaque, needs the walk below.
+		bool glass = false;
+		if (m_BVH.occluded(origin, dir, inv, max_t, glass)) return { 0.0f, 0.0f, 0.0f };
+		if (!glass) return { 1.0f, 1.0f, 1.0f };
+
 		Vector3 trans = { 1.0f, 1.0f, 1.0f };
 		Vector3 o = origin;
 		float remaining = max_t;
@@ -519,12 +532,7 @@ namespace me::systems {
 		// each interior segment absorbs by Beer–Lambert, exp(-σ·d) == pow(color, d),
 		// so tinted glass shadows scale with thickness. Mirrors the GPU backend.
 		for (int k = 0; k < 8; ++k) {
-			Vector3 inv = {
-				1.0f / (std::abs(dir.x) > 1e-8f ? dir.x : 1e-8f),
-				1.0f / (std::abs(dir.y) > 1e-8f ? dir.y : 1e-8f),
-				1.0f / (std::abs(dir.z) > 1e-8f ? dir.z : 1e-8f)
-			};
-			auto hit = m_BVH.traverse(o, dir, inv, remaining, *m_ActiveRegistry);
+			auto hit = m_BVH.traverse(o, dir, inv, remaining);
 			if (!hit) break; // nothing more in the way → the light is reached
 
 			if (hit->transmission <= 0.0f) return { 0.0f, 0.0f, 0.0f }; // opaque blocker
@@ -552,64 +560,18 @@ namespace me::systems {
 		return trans;
 	}
 
-	Vector3 RaytracerSystem::trace_ray(const me::raytracing::Ray& ray, int depth, uint32_t& seed, bool allow_emissive,
-		Vector3 throughput) {
+	Vector3 RaytracerSystem::direct_light(const me::raytracing::HitPayload& p, const Vector3& shadow_origin, uint32_t& seed) {
 		using namespace me::raytracing;
-
-		// Hits 0..max_bounces are shaded, as in the GPU loop (bounce <= max_bounces):
-		// "Max Bounces = N" means N bounces after the camera ray's hit.
-		if (depth > max_bounces)
-			return { 0.0f, 0.0f, 0.0f };
-
-		// Pre-compute 1/dir; guards against exact zeros to avoid inf*0 NaNs.
-		Vector3 inv_dir = {
-			1.0f / (std::abs(ray.direction.x) > 1e-8f ? ray.direction.x : 1e-8f),
-			1.0f / (std::abs(ray.direction.y) > 1e-8f ? ray.direction.y : 1e-8f),
-			1.0f / (std::abs(ray.direction.z) > 1e-8f ? ray.direction.z : 1e-8f)
-		};
-
-		// ==========================================
-		// 1. PRIMARY HIT via BVH
-		// ==========================================
-		auto hit = m_BVH.traverse(ray.origin, ray.direction, inv_dir, FLT_MAX, *m_ActiveRegistry);
-
-		if (!hit) return sky_color(ray.direction);
-
-		// Mutable copy: refraction-disabled glass is rewritten to a matte solid.
-		HitPayload p = *hit;
-		if (!enable_refraction && p.transmission > 0.0f) {
-			p.transmission = 0.0f;
-			p.roughness = 1.0f;
-		}
-		Vector3 shadow_origin = Vector3Add(p.hit_point, Vector3Scale(p.normal, 0.001f));
-
-		// ==========================================
-		// 2. EMISSION — early out for light sources
-		// ==========================================
-		// Camera rays and specular/glass bounces "see" the emitter and show it
-		// glowing. After a diffuse bounce, allow_emissive is false because Next
-		// Event Estimation already added this emitter's contribution directly at
-		// the previous surface — counting it again here would double the energy.
-		if ((p.emission.x + p.emission.y + p.emission.z) > 0.0f)
-			return allow_emissive ? p.emission : Vector3{ 0.0f, 0.0f, 0.0f };
-
-		// ==========================================
-		// 3. DIRECT LIGHTING (Point + Directional)
-		// ==========================================
 		Vector3 direct = { 0.0f, 0.0f, 0.0f };
 
+		// The lights come from the same flattened lists the GPU reads (world
+		// position, linear colour, direction toward the light), built with the
+		// BVH, so no shading point walks the registry or converts a colour.
+
 		// ---- Point lights: sample a disk of `radius` for soft shadows; 1/d² falloff ----
-		for (auto [e, l] : m_ActiveRegistry->view<me::components::LightComponent>()) {
-			auto* lt = m_ActiveRegistry->try_get_component<me::components::TransformComponent>(e);
-			if (!lt) continue;
-
-			Vector3 lcolor = {
-				std::pow(l.color.r / 255.0f, 2.2f),
-				std::pow(l.color.g / 255.0f, 2.2f),
-				std::pow(l.color.b / 255.0f, 2.2f)
-			};
-
-			const Vector3 light_pos = lt->world_position(); // a child light follows its parent
+		for (const auto& l : m_GPUPointLights) {
+			const Vector3& lcolor = l.color;
+			const Vector3& light_pos = l.position;
 			Vector3 to_l = Vector3Subtract(light_pos, shadow_origin);
 			float   center_dist = Vector3Length(to_l);
 			if (center_dist < 1e-4f) continue;
@@ -643,24 +605,9 @@ namespace me::systems {
 		}
 
 		// ---- Directional lights: cone-sample within `angular_radius` for soft shadows ----
-		for (auto [e, dl] : m_ActiveRegistry->view<me::components::DirectionalLightComponent>()) {
-			auto* lt = m_ActiveRegistry->try_get_component<me::components::TransformComponent>(e);
-			if (!lt) continue;
-
-			Vector3 lcolor = {
-				std::pow(dl.color.r / 255.0f, 2.2f),
-				std::pow(dl.color.g / 255.0f, 2.2f),
-				std::pow(dl.color.b / 255.0f, 2.2f)
-			};
-
-			float   pitch = lt->rotation.x * DEG2RAD;
-			float   yaw = lt->rotation.y * DEG2RAD;
-			Vector3 fwd = Vector3Normalize({
-				std::cos(pitch) * std::sin(yaw), -std::sin(pitch), std::cos(pitch) * std::cos(yaw) });
-			Vector3 ldir_base = { -fwd.x, -fwd.y, -fwd.z };
-
-			float   cos_max = std::cos(dl.angular_radius * DEG2RAD);
-			Vector3 ldir = enable_soft_shadows ? sample_cone(ldir_base, cos_max, seed) : ldir_base;
+		for (const auto& dl : m_GPUDirLights) {
+			const Vector3& lcolor = dl.color;
+			Vector3 ldir = enable_soft_shadows ? sample_cone(dl.direction, dl.cos_angular, seed) : dl.direction;
 			float   ndotl = std::max(0.0f, Vector3DotProduct(p.normal, ldir));
 			if (ndotl <= 0.0f) continue;
 
@@ -705,11 +652,64 @@ namespace me::systems {
 			direct.y += vis.y * em.emission.y * w;
 			direct.z += vis.z * em.emission.z * w;
 		}
+		return direct;
+	}
 
-		// Direct light is purely diffuse. Metals have no diffuse properties!
-		direct.x *= p.roughness * (1.0f - p.metallic);
-		direct.y *= p.roughness * (1.0f - p.metallic);
-		direct.z *= p.roughness * (1.0f - p.metallic);
+	Vector3 RaytracerSystem::trace_ray(const me::raytracing::Ray& ray, int depth, uint32_t& seed, bool allow_emissive,
+		Vector3 throughput) {
+		using namespace me::raytracing;
+
+		// Hits 0..max_bounces are shaded, as in the GPU loop (bounce <= max_bounces):
+		// "Max Bounces = N" means N bounces after the camera ray's hit.
+		if (depth > max_bounces)
+			return { 0.0f, 0.0f, 0.0f };
+
+		// Pre-compute 1/dir; guards against exact zeros to avoid inf*0 NaNs.
+		Vector3 inv_dir = {
+			1.0f / (std::abs(ray.direction.x) > 1e-8f ? ray.direction.x : 1e-8f),
+			1.0f / (std::abs(ray.direction.y) > 1e-8f ? ray.direction.y : 1e-8f),
+			1.0f / (std::abs(ray.direction.z) > 1e-8f ? ray.direction.z : 1e-8f)
+		};
+
+		// ==========================================
+		// 1. PRIMARY HIT via BVH
+		// ==========================================
+		auto hit = m_BVH.traverse(ray.origin, ray.direction, inv_dir, FLT_MAX);
+
+		if (!hit) return sky_color(ray.direction);
+
+		// Mutable copy: refraction-disabled glass is rewritten to a matte solid.
+		HitPayload p = *hit;
+		if (!enable_refraction && p.transmission > 0.0f) {
+			p.transmission = 0.0f;
+			p.roughness = 1.0f;
+		}
+		Vector3 shadow_origin = Vector3Add(p.hit_point, Vector3Scale(p.normal, 0.001f));
+
+		// ==========================================
+		// 2. EMISSION — early out for light sources
+		// ==========================================
+		// Camera rays and specular/glass bounces "see" the emitter and show it
+		// glowing. After a diffuse bounce, allow_emissive is false because Next
+		// Event Estimation already added this emitter's contribution directly at
+		// the previous surface — counting it again here would double the energy.
+		if ((p.emission.x + p.emission.y + p.emission.z) > 0.0f)
+			return allow_emissive ? p.emission : Vector3{ 0.0f, 0.0f, 0.0f };
+
+		// ==========================================
+		// 3. DIRECT LIGHTING (Point + Directional + Emissive)
+		// ==========================================
+		// Direct light is purely diffuse: metals and perfect mirrors have no
+		// diffuse part, so for them the light loops and their shadow rays are
+		// skipped outright (as on the GPU).
+		const float diffuse_w = p.roughness * (1.0f - p.metallic);
+		Vector3 direct = { 0.0f, 0.0f, 0.0f };
+		if (diffuse_w > 0.0f) {
+			direct = direct_light(p, shadow_origin, seed);
+			direct.x *= diffuse_w;
+			direct.y *= diffuse_w;
+			direct.z *= diffuse_w;
+		}
 
 		// ==========================================
 		// 4. AMBIENT (sky-derived, art-directable)
