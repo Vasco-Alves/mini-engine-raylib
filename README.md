@@ -1,3 +1,5 @@
+> **This project is now [Raytrail](https://github.com/Vasco-Alves/raytrail).** Same code and history under a new name; development continues there. This repository is archived, and its releases stay here.
+
 # Mini Engine Raylib
 
 **A small scene engine built on [raylib](https://www.raylib.com/). Build a scene once — press Play to run it as a game, or press Render to path-trace it into stills and animations.**
